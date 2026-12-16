@@ -27,15 +27,23 @@ namespace FastGithub.DomainResolve
         private record AddressElapsed(IPAddress Address, TimeSpan Elapsed);
         private readonly TimeSpan problemElapsedExpiration = TimeSpan.FromMinutes(1d);
         private readonly TimeSpan normalElapsedExpiration = TimeSpan.FromMinutes(5d);
-        private readonly TimeSpan connectTimeout = TimeSpan.FromSeconds(2d);
+        // TCP连接+TLS握手共用这段超时：线路抖动时TLS握手可能需要3~4秒，2秒会把慢但可用的IP判成不可用
+        private readonly TimeSpan connectTimeout = TimeSpan.FromSeconds(4d);
 
         /// <summary>
         /// 请求阶段失败的IP，短期不再参与排序
         /// </summary>
-        private readonly TimeSpan failedExpiration = TimeSpan.FromSeconds(90d);
+        // 请求阶段失败的IP短期拉黑时长：线路抖动时可用IP也可能偶发超时，90秒会误伤太久
+        private readonly TimeSpan failedExpiration = TimeSpan.FromSeconds(30d);
 
         private readonly IMemoryCache addressElapsedCache = new MemoryCache(Options.Create(new MemoryCacheOptions()));
         private readonly IMemoryCache failedAddressCache = new MemoryCache(Options.Create(new MemoryCacheOptions()));
+
+        /// <summary>
+        /// 全局探测并发上限：域名内候选IP是并行探测的，12个域名×8个候选会瞬时打出近百个TLS握手，
+        /// 在线路抖动时这波探测本身就会把端口打拥塞，反而让整轮刷新全部超时
+        /// </summary>
+        private readonly SemaphoreSlim probeSemaphore = new SemaphoreSlim(16, 16);
 
         private readonly DnsClient dnsClient;
 
@@ -183,35 +191,43 @@ namespace FastGithub.DomainResolve
                 return addressElapsed;
             }
 
-            var stopWatch = Stopwatch.StartNew();
+            await this.probeSemaphore.WaitAsync(cancellationToken);
             try
             {
-                using var timeoutTokenSource = new CancellationTokenSource(this.connectTimeout);
-                using var linkedTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutTokenSource.Token);
-                using var socket = new Socket(endPoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
-                await socket.ConnectAsync(endPoint, linkedTokenSource.Token);
-
-                // TCP可连接不代表HTTPS可用：被干扰的IP常常能完成TCP握手，随后在TLS阶段被重置
-                if (await CanHandshakeAsync(socket, dnsEndPoint.Host, linkedTokenSource.Token) == false)
+                var stopWatch = Stopwatch.StartNew();
+                try
                 {
-                    addressElapsed = new AddressElapsed(endPoint.Address, TimeSpan.MaxValue);
-                    return this.addressElapsedCache.Set(endPoint, addressElapsed, this.problemElapsedExpiration);
+                    using var timeoutTokenSource = new CancellationTokenSource(this.connectTimeout);
+                    using var linkedTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutTokenSource.Token);
+                    using var socket = new Socket(endPoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+                    await socket.ConnectAsync(endPoint, linkedTokenSource.Token);
+
+                    // TCP可连接不代表HTTPS可用：被干扰的IP常常能完成TCP握手，随后在TLS阶段被重置
+                    if (await CanHandshakeAsync(socket, dnsEndPoint.Host, linkedTokenSource.Token) == false)
+                    {
+                        addressElapsed = new AddressElapsed(endPoint.Address, TimeSpan.MaxValue);
+                        return this.addressElapsedCache.Set(endPoint, addressElapsed, this.problemElapsedExpiration);
+                    }
+
+                    addressElapsed = new AddressElapsed(endPoint.Address, stopWatch.Elapsed);
+                    return this.addressElapsedCache.Set(endPoint, addressElapsed, this.normalElapsedExpiration);
                 }
+                catch (Exception ex)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
 
-                addressElapsed = new AddressElapsed(endPoint.Address, stopWatch.Elapsed);
-                return this.addressElapsedCache.Set(endPoint, addressElapsed, this.normalElapsedExpiration);
-            }
-            catch (Exception ex)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-
-                addressElapsed = new AddressElapsed(endPoint.Address, TimeSpan.MaxValue);
-                var expiration = IsLocalNetworkProblem(ex) ? this.problemElapsedExpiration : this.normalElapsedExpiration;
-                return this.addressElapsedCache.Set(endPoint, addressElapsed, expiration);
+                    addressElapsed = new AddressElapsed(endPoint.Address, TimeSpan.MaxValue);
+                    var expiration = IsLocalNetworkProblem(ex) ? this.problemElapsedExpiration : this.normalElapsedExpiration;
+                    return this.addressElapsedCache.Set(endPoint, addressElapsed, expiration);
+                }
+                finally
+                {
+                    stopWatch.Stop();
+                }
             }
             finally
             {
-                stopWatch.Stop();
+                this.probeSemaphore.Release();
             }
         }
 

@@ -1,6 +1,6 @@
 # FastGithub
 
-![Version](https://img.shields.io/badge/version-2.6.1-blue)
+![Version](https://img.shields.io/badge/version-2.6.2-blue)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-informational)
 ![Framework](https://img.shields.io/badge/.NET-7.0-512BD4)
 ![UI](https://img.shields.io/badge/UI-WPF%20(net45)-9E9E9E)
@@ -535,6 +535,20 @@ powershell -ExecutionPolicy Bypass -File .\tools\Update-FastGithubIp.ps1 -Root E
 ---
 
 ## 更新日志
+
+### v2.6.2 (2026-12-16)
+
+**Fastly 抖动兼容版**：针对「`github.com` 能开但页面样式/脚本加载不出来、raw/头像/Releases 502」的线路问题，增强候选与重试，并降低探测对线路的冲击。
+
+修复：
+
+- **连接超时与重试**：代理出站 `connectTimeout`（TCP+TLS 握手）1.5 秒 → 4 秒，`connectTotalTimeout` 4 秒 → 14 秒；单次连接改为在总预算内多轮重枚举候选重试，避免线路抖动时首次握手超时直接 502
+- **补充 Fastly 候选 IP**：为 `*.githubusercontent.com`、`github.githubassets.com`、`*.github.io` 增加通用 Fastly anycast 候选（`151.101.{1,65,129,193}.194`）以及各 `185.199.108~111.x` 段候选，绕开失效的单个边缘 IP
+- **探测超时与失败降权**：探活超时 2 秒 → 4 秒；请求阶段失败的 IP 拉黑时长 90 秒 → 30 秒，线路恢复后可更快回到候选
+- **刷新预算与冷却**：启动刷新预算 75 秒 → 95 秒；请求失败触发的自动整轮刷新加 90 秒冷却，避免抖动期间反复整轮刷新
+- **探测并发上限**：每域名并行探测全部候选时增加全局并发 16 的信号量限制，避免一次刷新打出上百个 TLS 握手把本已拥塞的线路进一步打垮
+
+说明：本机实测当前网络到 Fastly 段（`151.101.x`、`185.199.x`）存在严重丢包/端口超时，直连 `pypi.org`、`cdn.jsdelivr.net` 等同样超时，属线路环境问题；本版本使能通时尽量稳定加载，线路完全不通时仍需更换网络或出口。
 
 ### v2.6.1 (2026-12-16)
 

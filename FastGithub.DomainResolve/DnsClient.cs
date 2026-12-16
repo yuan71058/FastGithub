@@ -249,10 +249,9 @@ namespace FastGithub.DomainResolve
         /// <returns></returns>
         private IEnumerable<IPAddress> GetSeedAddresses(string host, HashSet<IPAddress> exists)
         {
-            if (seedAddresses.TryGetValue(host, out var seeds) == false)
-            {
-                yield break;
-            }
+            var seeds = seedAddresses.TryGetValue(host, out var exact)
+                ? exact.Concat(GetWildcardSeedAddresses(host))
+                : GetWildcardSeedAddresses(host);
 
             foreach (var address in seeds)
             {
@@ -261,6 +260,31 @@ namespace FastGithub.DomainResolve
                     yield return address;
                 }
             }
+        }
+
+        /// <summary>
+        /// 获取通配符域名的内置候选IP
+        /// </summary>
+        /// <param name="host">域名</param>
+        /// <returns></returns>
+        private static IPAddress[] GetWildcardSeedAddresses(string host)
+        {
+            if (host.EndsWith(".githubusercontent.com", StringComparison.OrdinalIgnoreCase))
+            {
+                return fastlyUserContentSeeds;
+            }
+
+            if (host.EndsWith(".githubassets.com", StringComparison.OrdinalIgnoreCase))
+            {
+                return fastlyAssetsSeeds;
+            }
+
+            if (host.EndsWith(".github.io", StringComparison.OrdinalIgnoreCase))
+            {
+                return fastlyPagesSeeds;
+            }
+
+            return Array.Empty<IPAddress>();
         }
 
         /// <summary>
@@ -376,6 +400,47 @@ namespace FastGithub.DomainResolve
         /// <returns></returns>
         private readonly TimeSpan cryptDnsTimeout = TimeSpan.FromMilliseconds(1500d);
         private readonly TimeSpan fallbackDnsTimeout = TimeSpan.FromMilliseconds(2500d);
+
+        /// <summary>
+        /// Fastly 通用 anycast 入口：同属 Fastly 边缘网络，按 SNI/Host 路由到 GitHub 的 Fastly 服务。
+        /// GitHub 专用段 185.199.x 在部分网络下波动/限速时，这些入口可以作为替代路径。
+        /// </summary>
+        private static readonly IPAddress[] fastlyAnycastSeeds = new[]
+        {
+            IPAddress.Parse("151.101.1.194"),
+            IPAddress.Parse("151.101.65.194"),
+            IPAddress.Parse("151.101.129.194"),
+            IPAddress.Parse("151.101.193.194"),
+        };
+
+        private static readonly IPAddress[] fastlyUserContentSeeds = ConcatSeeds(new[]
+        {
+            IPAddress.Parse("185.199.110.133"),
+            IPAddress.Parse("185.199.109.133"),
+            IPAddress.Parse("185.199.111.133"),
+            IPAddress.Parse("185.199.108.133"),
+        });
+
+        private static readonly IPAddress[] fastlyAssetsSeeds = ConcatSeeds(new[]
+        {
+            IPAddress.Parse("185.199.108.154"),
+            IPAddress.Parse("185.199.110.154"),
+            IPAddress.Parse("185.199.109.154"),
+            IPAddress.Parse("185.199.111.154"),
+        });
+
+        private static readonly IPAddress[] fastlyPagesSeeds = ConcatSeeds(new[]
+        {
+            IPAddress.Parse("185.199.110.153"),
+            IPAddress.Parse("185.199.111.153"),
+            IPAddress.Parse("185.199.109.153"),
+            IPAddress.Parse("185.199.108.153"),
+        });
+
+        private static IPAddress[] ConcatSeeds(IPAddress[] dedicated)
+        {
+            return dedicated.Concat(fastlyAnycastSeeds).ToArray();
+        }
 
         private async Task<IList<IPAddress>> LookupAsync(IPEndPoint dns, DnsEndPoint endPoint, bool fastSort, TimeSpan queryTimeout, CancellationToken cancellationToken = default)
         {

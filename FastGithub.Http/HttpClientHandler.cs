@@ -24,31 +24,45 @@ namespace FastGithub.Http
         private readonly IDomainResolver domainResolver;
 
         /// <summary>
-        /// 单个IP的连接超时。可用入口建连通常在1秒内，1.5秒足以判定不可用，
-        /// 过长会让页面里的并发请求逐个白等，表现为整体转圈超时。
+        /// 单个IP的连接超时（含TCP连接与TLS握手）。
+        /// 线路抖动时到Fastly等节点的TLS握手可能要3~4秒，1.5秒会把"慢但能用"的IP全部判死；
+        /// 5秒可以覆盖这类慢洗手，又不会让真正不可达的IP拖太久（同批候选并行连接）。
         /// </summary>
-        private readonly TimeSpan connectTimeout = TimeSpan.FromSeconds(1.5d);
+        private readonly TimeSpan connectTimeout = TimeSpan.FromSeconds(4d);
 
         /// <summary>
         /// 一个请求尝试所有候选IP的总预算。
         /// 候选池可能有多个入口，若逐个等待超时，全不可用时会拖到十几秒；
         /// 有了总预算，候选再多也能在有限时间内失败并触发刷新。
+        /// 预算内允许对候选做多轮重试：线路丢包时同一次握手可能第一次卡住、重新握手就很快成功。
         /// </summary>
-        private readonly TimeSpan connectTotalTimeout = TimeSpan.FromSeconds(4d);
+        private readonly TimeSpan connectTotalTimeout = TimeSpan.FromSeconds(14d);
+
+        /// <summary>
+        /// 一轮候选全部失败后，重试下一轮前的短暂等待
+        /// </summary>
+        private static readonly TimeSpan RetryRoundDelay = TimeSpan.FromMilliseconds(250d);
 
         /// <summary>
         /// 同时保持的连接数。串行逐个试错时，落在一批坏IP上的请求要依次白等一次超时；
         /// 并行连接把最坏等待从"超时×候选数"降到"一次超时"。
         /// </summary>
-        private const int MaxParallelConnects = 3;
+        private const int MaxParallelConnects = 4;
 
         /// <summary>
         /// 首连的等待窗口。多数情况下第一个候选就能建成，先只发一个可以省下多余的握手；
         /// 超过这个窗口还没结果，说明它在踩坏IP，立刻把其余候选一起发出去。
         /// </summary>
-        private static readonly TimeSpan StaggerDelay = TimeSpan.FromMilliseconds(300d);
+        private static readonly TimeSpan StaggerDelay = TimeSpan.FromMilliseconds(250d);
+
+        /// <summary>
+        /// 自动刷新最小间隔。线路抖动时请求失败会频繁触发自动刷新，
+        /// 每轮刷新要对全部域名做上百次TCP+TLS握手，刷新过密反而加重拥堵、把可用IP也探测成不可用。
+        /// </summary>
+        private static readonly TimeSpan autoRefreshCooldown = TimeSpan.FromSeconds(90d);
 
         private static int refreshingToken = 0;
+        private static long lastAutoRefreshTicks = long.MinValue;
 
         /// <summary>
         /// HttpClientHandler
@@ -120,37 +134,44 @@ namespace FastGithub.Http
         private async ValueTask<Stream> ConnectCallback(SocketsHttpConnectionContext context, CancellationToken cancellationToken)
         {
             var innerExceptions = new List<Exception>();
-            var ipEndPoints = this.GetIPEndPointsAsync(context.DnsEndPoint, cancellationToken);
 
             using var totalTokenSource = new CancellationTokenSource(this.connectTotalTimeout);
             using var totalToken = CancellationTokenSource.CreateLinkedTokenSource(totalTokenSource.Token, cancellationToken);
 
-            var batch = new List<IPEndPoint>(MaxParallelConnects);
-
             try
             {
-                await foreach (var ipEndPoint in ipEndPoints.WithCancellation(totalToken.Token))
+                while (totalToken.IsCancellationRequested == false)
                 {
-                    batch.Add(ipEndPoint);
-                    if (batch.Count < MaxParallelConnects)
+                    var batch = new List<IPEndPoint>(MaxParallelConnects);
+                    await foreach (var ipEndPoint in this.GetIPEndPointsAsync(context.DnsEndPoint, cancellationToken).WithCancellation(totalToken.Token))
                     {
-                        continue;
+                        batch.Add(ipEndPoint);
+                        if (batch.Count < MaxParallelConnects)
+                        {
+                            continue;
+                        }
+
+                        var stream = await this.ConnectBatchAsync(context, batch, innerExceptions, totalToken.Token);
+                        if (stream != null)
+                        {
+                            return stream;
+                        }
+                        batch.Clear();
                     }
 
-                    var stream = await this.ConnectBatchAsync(context, batch, innerExceptions, totalToken.Token);
-                    if (stream != null)
+                    if (batch.Count > 0)
                     {
-                        return stream;
+                        var stream = await this.ConnectBatchAsync(context, batch, innerExceptions, totalToken.Token);
+                        if (stream != null)
+                        {
+                            return stream;
+                        }
                     }
-                    batch.Clear();
-                }
 
-                if (batch.Count > 0)
-                {
-                    var stream = await this.ConnectBatchAsync(context, batch, innerExceptions, totalToken.Token);
-                    if (stream != null)
+                    // 本轮候选全部失败：预算没用完就重新枚举候选再试一轮
+                    if (totalToken.IsCancellationRequested == false)
                     {
-                        return stream;
+                        await Task.Delay(RetryRoundDelay, totalToken.Token);
                     }
                 }
             }
@@ -290,6 +311,14 @@ namespace FastGithub.Http
 
             try
             {
+                // 冷却期内不重复触发整轮刷新，避免失败→刷新→继续失败→更频繁刷新的恶性循环
+                var now = Environment.TickCount64;
+                var last = Interlocked.Read(ref lastAutoRefreshTicks);
+                if (last != long.MinValue && now - last < (long)autoRefreshCooldown.TotalMilliseconds)
+                {
+                    return;
+                }
+                Interlocked.Exchange(ref lastAutoRefreshTicks, now);
                 await this.domainResolver.RefreshAsync(CancellationToken.None);
             }
             catch (Exception)
