@@ -164,10 +164,10 @@ Program.Main()
 | 类 | 职责 |
 |----|------|
 | `DnscryptProxy` | 管理 dnscrypt-proxy 子进程（加密 DNS 代理） |
-| `DnsClient` | DNS 查询客户端：优先本地 dnscrypt-proxy（1.5s 限时），无结果再并行查 FallbackDns（2.5s 限时）；只返回 IPv4；同一 DNS 连续 3 次失败熔断 5 分钟 |
+| `DnsClient` | DNS 查询客户端：优先本地 dnscrypt-proxy（1.5s 限时），无结果再并行查 FallbackDns（2.5s 限时）；只返回 IPv4；同一 DNS 连续 3 次失败熔断 5 分钟。种子候选除各域名固定 IP 外，按后缀（`.githubusercontent.com` / `.githubassets.com` / `.github.io`）附加 Fastly 边缘 IP（185.199.108~111.x）与通用 anycast（151.101.{1,65,129,193}.194） |
 | `DomainResolver` | 高层域名解析器，带缓存、测速与刷新互斥（同一时刻只跑一轮刷新/测速） |
 | `HostsService` | 在线 hosts 源（双源并行合并，单源超时 6s，原子替换映射）；域名匹配支持通配符向上覆盖（`github.io` 覆盖 `*.github.io`） |
-| `IPAddressService` | TCP + TLS 两段探测与延迟排序，只保留 IPv4 候选 |
+| `IPAddressService` | TCP + TLS 两段探测（共用 4s 超时）与延迟排序，只保留 IPv4 候选；请求失败 IP 拉黑 30s；全局探测并发上限 16（`SemaphoreSlim`），缓存命中与黑名单快速路径不占名额 |
 | `PersistenceService` | 将已解析端点持久化到 `dnsendpoints.json`，已验证 IP 持久化到 `ipaddresses.json` |
 | `DomainResolveHostedService` | 后台服务：每 60 秒执行一次 IP 测速，每 1 小时刷新一次在线 hosts 源 |
 | `TomlUtil` | 读写 dnscrypt-proxy 的 TOML 配置文件 |
@@ -195,7 +195,7 @@ DomainResolveHostedService（每 60 秒）
       → 对每个已知端点:
         → IPAddressService.GetAddressesAsync()
           → 合并历史 IP + 新解析 IP（hosts 源优先，未覆盖/不可用回退 DNS）
-          → TCP 连接(2s) + TLS 握手两段探测
+          → TCP 连接(4s) + TLS 握手两段探测（受全局 16 并发信号量限制）
           → 按延迟排序，过滤不可达 IP
         → 更新内存缓存
 ```
@@ -204,8 +204,8 @@ DomainResolveHostedService（每 60 秒）
 
 | 入口 | 方法 | 预算 | 并发策略 |
 |------|------|------|----------|
-| 手动/启动/定时（`/refresh-ip`） | `RefreshHostsAsync` | 75 秒（Startup 端 `CancellationTokenSource`） | 最高优先级：先取消正在跑的自动刷新与后台测速，再获取互斥锁 |
-| 请求全部失败自动触发 | `RefreshAsync` | 60 秒 | 尝试无等待获取锁，已有刷新在进行则直接跳过 |
+| 手动/启动/定时（`/refresh-ip`） | `RefreshHostsAsync` | 95 秒（Startup 端 `CancellationTokenSource`） | 最高优先级：先取消正在跑的自动刷新与后台测速，再获取互斥锁 |
+| 请求全部失败自动触发 | `RefreshAsync` | 60 秒 | 90 秒冷却（`autoRefreshCooldown`）；尝试无等待获取锁，已有刷新在进行则直接跳过 |
 | 后台周期测速 | `TestSpeedAsync` | 60 秒 | 尝试无等待获取锁，拿不到则本轮跳过 |
 
 刷新流程（两者一致）：`ClearCache()` → 启动 hosts 源刷新 → 最多等 hosts 2.5 秒 → `TestSpeedCoreAsync` → 等待 hosts 结果并汇总。测速超时采用软超时：预算用完立即返回已完成的结果（`timedOut: true`），后台任务随取消令牌结束。
@@ -253,7 +253,7 @@ HttpClient.SendAsync()
     → 将 URI 改写为 http:// (TLS 由 SslStream 手动处理)
     → SocketsHttpHandler.ConnectCallback
       → GetIPEndPointsAsync() (自定义 DNS 解析)
-      → ConnectAsync() (尝试每个 IP, 10s 超时)
+      → ConnectAsync() (在 14s 总预算内多轮重枚举候选重试，每轮间隔 250ms；单 IP 握手超时 4s；最多 4 个并发、错峰 250ms)
         → 创建 Socket → NetworkStream
         → 如果 HTTPS: SslStream.AuthenticateAsClient(targetHost=伪造SNI)
         → 自定义证书验证 (支持通配符匹配 + 名称不匹配忽略)
