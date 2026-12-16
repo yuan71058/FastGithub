@@ -109,9 +109,14 @@ namespace FastGithub.DomainResolve
         {
             var ipEndPoints = new HashSet<IPEndPoint>();
 
-            // 历史未过期的IP节点
+            // 历史未过期的IP节点（忽略历史持久化里可能残留的IPv6，本机网络不可达，探测只会白等超时）
             foreach (var address in oldAddresses)
             {
+                if (address.AddressFamily != AddressFamily.InterNetwork)
+                {
+                    continue;
+                }
+
                 var domainAddress = new DomainAddress(dnsEndPoint.Host, address);
                 if (this.domainAddressCache.TryGetValue(domainAddress, out _))
                 {
@@ -122,6 +127,11 @@ namespace FastGithub.DomainResolve
             // 新解析出的IP节点（在线hosts源优先，需要时补充DNS结果）
             await foreach (var address in this.dnsClient.ResolveAsync(dnsEndPoint, fastSort: false, cancellationToken, hostsOnly))
             {
+                if (address.AddressFamily != AddressFamily.InterNetwork)
+                {
+                    continue;
+                }
+
                 ipEndPoints.Add(new IPEndPoint(address, dnsEndPoint.Port));
                 var domainAddress = new DomainAddress(dnsEndPoint.Host, address);
                 this.domainAddressCache.Set(domainAddress, default(object), this.domainAddressExpiration);

@@ -202,16 +202,35 @@ namespace FastGithub.DomainResolve
                 yield break;
             }
 
-            // hosts源未覆盖、或hosts源提供的IP不可用时，补充DNS查询结果
-            await foreach (var dns in this.GetDnsServersAsync(cancellationToken))
+            // hosts源未覆盖、或hosts源提供的IP不可用时，补充DNS查询结果：
+            // 先问本地dnscrypt（毫秒级返回，命中就不等公共DNS的超时）；没结果再并行问公共DNS
+            var dnsServers = await this.GetDnsServersAsync(cancellationToken);
+            var resolved = false;
+            foreach (var group in new[] { dnsServers.Where(item => item.Port != DNS_PORT).ToArray(), dnsServers.Where(item => item.Port == DNS_PORT).ToArray() })
             {
-                var addresses = await this.LookupAsync(dns, endPoint, fastSort, cancellationToken);
-                foreach (var address in addresses)
+                if (group.Length == 0)
                 {
-                    if (hashSet.Add(address) == true)
+                    continue;
+                }
+
+                var timeout = group[0].Port == DNS_PORT ? fallbackDnsTimeout : cryptDnsTimeout;
+                var lookups = group.Select(dns => this.LookupAsync(dns, endPoint, fastSort, timeout, cancellationToken)).ToArray();
+                var lookupResults = await Task.WhenAll(lookups);
+                foreach (var addresses in lookupResults)
+                {
+                    foreach (var address in addresses)
                     {
-                        yield return address;
+                        if (hashSet.Add(address) == true)
+                        {
+                            resolved = true;
+                            yield return address;
+                        }
                     }
+                }
+
+                if (resolved)
+                {
+                    break;
                 }
             }
 
@@ -248,22 +267,26 @@ namespace FastGithub.DomainResolve
         /// 获取dns服务
         /// </summary>
         /// <returns></returns>
-        private async IAsyncEnumerable<IPEndPoint> GetDnsServersAsync([EnumeratorCancellation] CancellationToken cancellationToken)
+        private async Task<IReadOnlyList<IPEndPoint>> GetDnsServersAsync(CancellationToken cancellationToken)
         {
+            var servers = new List<IPEndPoint>();
             var cryptDns = this.dnscryptProxy.LocalEndPoint;
             if (cryptDns != null)
             {
-                yield return cryptDns;
-                yield return cryptDns;
+                servers.Add(cryptDns);
             }
 
-            foreach (var dns in this.fastGithubConfig.FallbackDns)
+            // 可用性探测也并行做：串行时每个不可用的DNS都要等一次2秒TCP超时，刷新后首次解析会被拖住
+            var fallbacks = this.fastGithubConfig.FallbackDns;
+            var available = await Task.WhenAll(fallbacks.Select(dns => this.IsDnsAvailableAsync(dns, cancellationToken).AsTask()));
+            for (var i = 0; i < fallbacks.Length; i++)
             {
-                if (await this.IsDnsAvailableAsync(dns, cancellationToken))
+                if (available[i] == true)
                 {
-                    yield return dns;
+                    servers.Add(fallbacks[i]);
                 }
             }
+            return servers;
         }
 
         /// <summary>
@@ -351,7 +374,10 @@ namespace FastGithub.DomainResolve
         /// <param name="fastSort"></param>
         /// <param name="cancellationToken"></param>
         /// <returns></returns>
-        private async Task<IList<IPAddress>> LookupAsync(IPEndPoint dns, DnsEndPoint endPoint, bool fastSort, CancellationToken cancellationToken = default)
+        private readonly TimeSpan cryptDnsTimeout = TimeSpan.FromMilliseconds(1500d);
+        private readonly TimeSpan fallbackDnsTimeout = TimeSpan.FromMilliseconds(2500d);
+
+        private async Task<IList<IPAddress>> LookupAsync(IPEndPoint dns, DnsEndPoint endPoint, bool fastSort, TimeSpan queryTimeout, CancellationToken cancellationToken = default)
         {
             var key = $"{dns}/{endPoint}";
             var semaphore = this.semaphoreSlims.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
@@ -363,13 +389,17 @@ namespace FastGithub.DomainResolve
                 {
                     return value;
                 }
-                var result = await this.LookupCoreAsync(dns, endPoint, fastSort, cancellationToken);
+
+                // 单个DNS查询限时：TCP请求解析器自身没有超时，连接被丢包的DNS可能要等系统默认的二十多秒
+                using var timeoutSource = new CancellationTokenSource(queryTimeout);
+                using var linkedTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutSource.Token);
+                var result = await this.LookupCoreAsync(dns, endPoint, fastSort, linkedTokenSource.Token);
                 this.ReportDnsSuccess(dns);
                 return this.dnsLookupCache.Set(key, result.Addresses, result.TimeToLive);
             }
             catch (OperationCanceledException)
             {
-                // 调用方主动取消（如刷新超时）不算DNS本身的问题
+                // 调用方主动取消（如刷新超时）不算DNS本身的问题；单个DNS自身查询超时则计入熔断
                 if (cancellationToken.IsCancellationRequested == false)
                 {
                     this.ReportDnsFailure(dns);
@@ -435,8 +465,10 @@ namespace FastGithub.DomainResolve
                 : new UdpRequestResolver(dns, new TcpRequestResolver(dns), this.resolveTimeout);
 
             var addressRecords = await GetAddressRecordsAsync(resolver, endPoint.Host, cancellationToken);
+            // 只保留IPv4：本机网络下IPv6入口不可达，探测必超时，放进候选池只会让每个请求白等
             var addresses = (IList<IPAddress>)addressRecords
-                .Where(item => IPAddress.IsLoopback(item.IPAddress) == false)
+                .Where(item => IPAddress.IsLoopback(item.IPAddress) == false
+                    && item.IPAddress.AddressFamily == AddressFamily.InterNetwork)
                 .Select(item => item.IPAddress)
                 .ToArray();
 

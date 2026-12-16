@@ -18,12 +18,34 @@ namespace FastGithub.DomainResolve
         private const int MAX_IP_COUNT = 3;
         private const int MAX_CONCURRENCY = 12;
         private const int MAX_MERGED_ADDRESS_COUNT = 8;
+
+        /// <summary>
+        /// 自动刷新（请求全部失败时触发）的预算。此前自动刷新没有超时，
+        /// 实测会跑 2~3 分钟并和手动刷新并发叠跑，把网络和并发槽一起打满。
+        /// </summary>
+        private static readonly TimeSpan autoRefreshTimeout = TimeSpan.FromSeconds(60d);
+
         private readonly DnsClient dnsClient;
         private readonly PersistenceService persistence;
         private readonly IPAddressService addressService;
         private readonly HostsService hostsService;
         private readonly ILogger<DomainResolver> logger;
         private readonly ConcurrentDictionary<DnsEndPoint, IPAddress[]> dnsEndPointAddress = new();
+
+        /// <summary>
+        /// 同一时刻只允许一轮刷新在跑，避免清缓存与测速互相踩踏
+        /// </summary>
+        private readonly SemaphoreSlim refreshLocker = new(1, 1);
+
+        /// <summary>
+        /// 正在进行的自动刷新的取消源，手动刷新开始时用来抢占它
+        /// </summary>
+        private CancellationTokenSource? autoRefreshCancelSource;
+
+        /// <summary>
+        /// 后台周期测速的取消源，手动刷新开始时用来抢占它，避免启动时后台测速占着锁把刷新预算耗光
+        /// </summary>
+        private CancellationTokenSource? backgroundTestCancelSource;
 
         /// <summary>
         /// 域名解析器
@@ -56,7 +78,12 @@ namespace FastGithub.DomainResolve
             // IP是否仍然可用由后续测速复核，不可用的会被剔除。
             foreach (var (endPoint, addresses) in persistence.ReadAddressEntries())
             {
-                this.dnsEndPointAddress[endPoint] = addresses;
+                // 历史快照可能残留IPv6地址，本机网络不可达，加载时直接剔除
+                var ipv4Addresses = addresses.Where(item => item.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork).ToArray();
+                if (ipv4Addresses.Length > 0)
+                {
+                    this.dnsEndPointAddress[endPoint] = ipv4Addresses;
+                }
             }
         }
 
@@ -96,7 +123,23 @@ namespace FastGithub.DomainResolve
         /// <returns></returns>
         public async Task TestSpeedAsync(CancellationToken cancellationToken = default)
         {
-            await this.TestSpeedCoreAsync(cancellationToken);
+            // 与手动/自动刷新互斥：后台周期测速不再和刷新并发抢网络与并发槽
+            if (await this.refreshLocker.WaitAsync(0).ConfigureAwait(false) == false)
+            {
+                return;
+            }
+
+            this.backgroundTestCancelSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            this.backgroundTestCancelSource.CancelAfter(autoRefreshTimeout);
+            try
+            {
+                await this.TestSpeedCoreAsync(this.backgroundTestCancelSource.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                this.backgroundTestCancelSource = null;
+                this.refreshLocker.Release();
+            }
         }
 
         /// <summary>
@@ -201,32 +244,89 @@ namespace FastGithub.DomainResolve
 
         /// <summary>
         /// 刷新所有域名的IP（清空所有缓存并重新解析测速）
+        /// 由连接失败自动触发：不排队、有预算，已有刷新在跑时直接跳过
         /// </summary>
         /// <param name="cancellationToken"></param>
         /// <returns></returns>
         public async Task<RefreshIpResult> RefreshAsync(CancellationToken cancellationToken = default)
         {
-            this.logger.LogInformation("触发IP刷新：清空缓存并重新解析测速");
-            this.ClearCache();
+            if (await this.refreshLocker.WaitAsync(0).ConfigureAwait(false) == false)
+            {
+                this.logger.LogInformation("已有IP刷新正在进行，跳过本次自动刷新");
+                return new RefreshIpResult();
+            }
 
-            var (domainCount, addressCount, timedOut) = await this.TestSpeedCoreAsync(cancellationToken);
-            var hosts = await this.hostsService.RefreshAsync(CancellationToken.None);
-            return this.CreateResult(domainCount, addressCount, hosts, timedOut);
+            try
+            {
+                this.logger.LogInformation("触发IP刷新：清空缓存并重新解析测速");
+                this.autoRefreshCancelSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                this.autoRefreshCancelSource.CancelAfter(autoRefreshTimeout);
+                var token = this.autoRefreshCancelSource.Token;
+
+                this.ClearCache();
+
+                // hosts源拉取与测速并行，但最多等它2.5秒再开始测速：
+                // 既不等慢源超时，也避免刚启动时hosts映射还空着，大量域名被迫走DNS回退把所有并发槽拖住
+                var hostsTask = this.hostsService.RefreshAsync(CancellationToken.None);
+                await Task.WhenAny(hostsTask, Task.Delay(TimeSpan.FromMilliseconds(2500d), token)).ConfigureAwait(false);
+                var (domainCount, addressCount, timedOut) = await this.TestSpeedCoreAsync(token).ConfigureAwait(false);
+                var hosts = await WaitHostsAsync(hostsTask).ConfigureAwait(false);
+                return this.CreateResult(domainCount, addressCount, hosts, timedOut);
+            }
+            finally
+            {
+                this.autoRefreshCancelSource = null;
+                this.refreshLocker.Release();
+            }
         }
 
         /// <summary>
         /// 刷新所有域名的IP（优先使用在线hosts源，未覆盖的域名回退DNS查询）
+        /// 手动/启动/定时触发：如果有自动刷新在跑，先取消它，避免两轮刷新并发
         /// </summary>
         /// <param name="cancellationToken"></param>
         /// <returns></returns>
         public async Task<RefreshIpResult> RefreshHostsAsync(CancellationToken cancellationToken = default)
         {
-            this.logger.LogInformation("手动触发IP刷新：优先使用在线hosts源");
-            this.ClearCache();
+            // 手动刷新优先级最高：取消正在跑的自动刷新和后台测速，立即拿到锁，不浪费刷新预算
+            this.backgroundTestCancelSource?.Cancel();
+            this.autoRefreshCancelSource?.Cancel();
+            await this.refreshLocker.WaitAsync(cancellationToken).ConfigureAwait(false);
 
-            var hosts = await this.hostsService.RefreshAsync(CancellationToken.None);
-            var (domainCount, addressCount, timedOut) = await this.TestSpeedCoreAsync(cancellationToken);
-            return this.CreateResult(domainCount, addressCount, hosts, timedOut);
+            try
+            {
+                this.logger.LogInformation("手动触发IP刷新：优先使用在线hosts源");
+                this.ClearCache();
+
+                // hosts源拉取与测速并行，但最多等它2.5秒再开始测速，保证hosts映射已就绪
+                var hostsTask = this.hostsService.RefreshAsync(CancellationToken.None);
+                await Task.WhenAny(hostsTask, Task.Delay(TimeSpan.FromMilliseconds(2500d), cancellationToken)).ConfigureAwait(false);
+                var (domainCount, addressCount, timedOut) = await this.TestSpeedCoreAsync(cancellationToken).ConfigureAwait(false);
+                var hosts = await WaitHostsAsync(hostsTask).ConfigureAwait(false);
+                return this.CreateResult(domainCount, addressCount, hosts, timedOut);
+            }
+            finally
+            {
+                this.refreshLocker.Release();
+            }
+        }
+
+        /// <summary>
+        /// 等待hosts源刷新结果，异常不向外抛出，转为失败结果
+        /// </summary>
+        /// <param name="hostsTask"></param>
+        /// <returns></returns>
+        private async Task<HostsRefreshResult> WaitHostsAsync(Task<HostsRefreshResult> hostsTask)
+        {
+            try
+            {
+                return await hostsTask.ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                this.logger.LogWarning($"在线hosts源刷新异常：{ex.Message}");
+                return new HostsRefreshResult { Success = false, Error = ex.Message };
+            }
         }
 
         /// <summary>
@@ -257,6 +357,11 @@ namespace FastGithub.DomainResolve
 
             foreach (var address in oldAddresses)
             {
+                if (address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+                {
+                    continue;
+                }
+
                 if (merged.Count >= MAX_MERGED_ADDRESS_COUNT)
                 {
                     break;

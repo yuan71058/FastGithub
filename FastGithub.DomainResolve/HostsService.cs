@@ -1,6 +1,5 @@
 using Microsoft.Extensions.Logging;
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
@@ -51,7 +50,11 @@ namespace FastGithub.DomainResolve
 
         private readonly HttpClient httpClient;
         private readonly ILogger<HostsService> logger;
-        private readonly ConcurrentDictionary<string, IReadOnlyList<IPAddress>> mapping = new();
+
+        /// <summary>
+        /// 当前域名映射。刷新时整体替换引用，避免"先清空再填充"期间读到空映射。
+        /// </summary>
+        private volatile IReadOnlyDictionary<string, IReadOnlyList<IPAddress>> mapping = new Dictionary<string, IReadOnlyList<IPAddress>>(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>
         /// 在线hosts源解析服务
@@ -60,9 +63,10 @@ namespace FastGithub.DomainResolve
         public HostsService(ILogger<HostsService> logger)
         {
             this.logger = logger;
+            // 双源并行拉取，超时取最慢的源；宽松的超时会让一次刷新白等十几秒
             this.httpClient = new HttpClient(new HttpClientHandler { UseProxy = false })
             {
-                Timeout = TimeSpan.FromSeconds(20d)
+                Timeout = TimeSpan.FromSeconds(6d)
             };
         }
 
@@ -122,11 +126,7 @@ namespace FastGithub.DomainResolve
                 };
             }
 
-            this.mapping.Clear();
-            foreach (var item in merged)
-            {
-                this.mapping[item.Key] = item.Value;
-            }
+            this.mapping = merged;
 
             this.logger.LogInformation($"已更新在线hosts解析，{successCount}/{HOSTS_URLS.Length}个源、共{this.mapping.Count}个域名");
             return new HostsRefreshResult
@@ -162,13 +162,31 @@ namespace FastGithub.DomainResolve
 
         /// <summary>
         /// 获取指定域名在hosts源中的IP地址
+        /// 支持通配符语义：子域名未直接命中时，逐级向上匹配父域名，
+        /// 例如 hosts 源里的 github.io 条目可以覆盖 x.github.io。
         /// </summary>
         /// <param name="host">域名</param>
         /// <param name="addresses">命中的IP列表</param>
         /// <returns></returns>
         public bool TryGetAddresses(string host, out IReadOnlyList<IPAddress> addresses)
         {
-            return this.mapping.TryGetValue(host, out addresses!);
+            var current = host;
+            while (true)
+            {
+                if (this.mapping.TryGetValue(current, out addresses!) && addresses.Count > 0)
+                {
+                    return true;
+                }
+
+                var index = current.IndexOf('.');
+                if (index < 0 || index == current.Length - 1)
+                {
+                    addresses = Array.Empty<IPAddress>();
+                    return false;
+                }
+
+                current = current[(index + 1)..];
+            }
         }
 
         /// <summary>
@@ -178,7 +196,7 @@ namespace FastGithub.DomainResolve
         /// <returns></returns>
         public bool IsCovered(string host)
         {
-            return this.mapping.TryGetValue(host, out var addresses) && addresses.Count > 0;
+            return this.TryGetAddresses(host, out _);
         }
 
         /// <summary>

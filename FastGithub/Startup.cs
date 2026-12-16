@@ -26,7 +26,8 @@ namespace FastGithub
     static class Startup
     {
         private const string FASTGITHUB = "FastGithub";
-        private static readonly TimeSpan refreshTimeout = TimeSpan.FromSeconds(45d);
+        // 刷新预算：UI侧HttpClient超时为120秒，这里给足测速余量，避免48个域名在45秒处被截断成"部分完成"
+        private static readonly TimeSpan refreshTimeout = TimeSpan.FromSeconds(75d);
         private static readonly JsonSerializerOptions jsonOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
         /// <summary>
