@@ -349,6 +349,14 @@ rd /s /q "$env:AppData\WindivertDotnet"        # 删除释放目录，下次启�
 
 ## 常见问题
 
+**浏览器提示 `ERR_CONNECTION_TIMED_OUT`、一直打不开 GitHub**
+
+按以下顺序排查：
+
+1. 确认托盘 FastGithub 正在运行；关闭 `FastGithub.UI.exe` 窗口会同时结束后端进程（日志会记录「父进程已退出」），重新运行 `FastGithub.UI.exe` 即可。
+2. 查看 `logs/log.txt`：如果出现多个公共 DNS（如 `223.5.5.5`、`119.29.29.29`）连续查询失败，或 `avatars.githubusercontent.com`、`github.githubassets.com` 等 Fastly 段超时/502，属于当前线路短时抖动，通常 1~2 分钟恢复。
+3. 线路恢复后旧的错误页不会自动重载，按 `Ctrl+R` 重新加载；如果之前访问过源码 zip 或旧的 codeload 301，请清除 `github.com`、`codeload.github.com` 缓存或改用无痕窗口重试。
+
 **git 报 SSL 证书错误**
 
 ```bash
