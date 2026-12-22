@@ -19,6 +19,7 @@ namespace FastGithub.DomainResolve
     {
         private static readonly string dataFile = "dnsendpoints.json";
         private static readonly string addressFile = "ipaddresses.json";
+        private static readonly string addressVersionFile = "ipaddresses.version";
         private static readonly SemaphoreSlim dataLocker = new(1, 1); 
 
         private readonly FastGithubConfig fastGithubConfig;
@@ -145,6 +146,14 @@ namespace FastGithub.DomainResolve
                 return Array.Empty<(DnsEndPoint, IPAddress[])>();
             }
 
+            // 候选快照按程序版本隔离：旧版本可能把错误IP（如 hosts 向上匹配把 github.com 的IP
+            // 写进 uploads.github.com）持久化，升级后继续合并会让错误IP永远留在候选里
+            var version = typeof(PersistenceService).Assembly.GetName().Version?.ToString() ?? string.Empty;
+            if (ReadAddressVersion() != version)
+            {
+                return Array.Empty<(DnsEndPoint, IPAddress[])>();
+            }
+
             try
             {
                 dataLocker.Wait();
@@ -214,6 +223,7 @@ namespace FastGithub.DomainResolve
 
                 var utf8Json = JsonSerializer.SerializeToUtf8Bytes(addressItems, AddressItemsContext.Default.AddressItemArray);
                 await File.WriteAllBytesAsync(addressFile, utf8Json, cancellationToken);
+                WriteAddressVersion();
             }
             catch (Exception ex)
             {
@@ -222,6 +232,30 @@ namespace FastGithub.DomainResolve
             finally
             {
                 dataLocker.Release();
+            }
+        }
+
+        private static string ReadAddressVersion()
+        {
+            try
+            {
+                return File.Exists(addressVersionFile) ? File.ReadAllText(addressVersionFile).Trim() : string.Empty;
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        private static void WriteAddressVersion()
+        {
+            try
+            {
+                var version = typeof(PersistenceService).Assembly.GetName().Version?.ToString() ?? string.Empty;
+                File.WriteAllText(addressVersionFile, version);
+            }
+            catch
+            {
             }
         }
     }

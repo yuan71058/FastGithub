@@ -546,6 +546,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\Update-FastGithubIp.ps1 -Root E
 
 - **hosts 向上匹配范围收窄**：v2.6.1 引入的 hosts 通配向上匹配会把 `github.com` 条目的 IP 套用到 `uploads.github.com` 等独立子服务上；该域名真实地址为 `20.205.243.161`，打到 `github.com` 的 IP 会返回 301 重定向到 `github.com/repos/...`，导致发行版附件上传失败
 - 现仅对显式通配父域名（当前为 `github.io`，覆盖 `*.github.io`）做向上匹配，其余子域名未精确命中时照常走 DNS 回退
+- **候选快照按版本隔离**：`ipaddresses.json` 增加 `ipaddresses.version` 标记，程序升级后旧快照自动失效并重新解析，避免旧版写入的错误 IP 被长期合并保留
 
 ### v2.6.2 (2026-12-16)
 
