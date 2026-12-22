@@ -161,32 +161,40 @@ namespace FastGithub.DomainResolve
         }
 
         /// <summary>
+        /// 允许用父域名条目覆盖子域名的通配父域名。
+        /// 只有这些域名（如 github.io 覆盖 *.github.io）才做向上匹配；
+        /// 不能对所有父域名向上匹配：hosts源里的 github.com 条目会被 uploads.github.com
+        /// 等独立子服务误用，导致请求打到错误的站点并返回 301，上传发行版附件等操作必失败。
+        /// </summary>
+        private static readonly string[] WILDCARD_PARENT_HOSTS = { "github.io" };
+
+        /// <summary>
         /// 获取指定域名在hosts源中的IP地址
-        /// 支持通配符语义：子域名未直接命中时，逐级向上匹配父域名，
-        /// 例如 hosts 源里的 github.io 条目可以覆盖 x.github.io。
+        /// 支持通配符语义：子域名未直接命中时，仅当父域名属于 WILDCARD_PARENT_HOSTS 时向上匹配。
         /// </summary>
         /// <param name="host">域名</param>
         /// <param name="addresses">命中的IP列表</param>
         /// <returns></returns>
         public bool TryGetAddresses(string host, out IReadOnlyList<IPAddress> addresses)
         {
-            var current = host;
-            while (true)
+            if (this.mapping.TryGetValue(host, out addresses!) && addresses.Count > 0)
             {
-                if (this.mapping.TryGetValue(current, out addresses!) && addresses.Count > 0)
+                return true;
+            }
+
+            foreach (var parent in WILDCARD_PARENT_HOSTS)
+            {
+                if (host.Length > parent.Length + 1
+                    && host.EndsWith("." + parent, StringComparison.OrdinalIgnoreCase)
+                    && this.mapping.TryGetValue(parent, out addresses!)
+                    && addresses.Count > 0)
                 {
                     return true;
                 }
-
-                var index = current.IndexOf('.');
-                if (index < 0 || index == current.Length - 1)
-                {
-                    addresses = Array.Empty<IPAddress>();
-                    return false;
-                }
-
-                current = current[(index + 1)..];
             }
+
+            addresses = Array.Empty<IPAddress>();
+            return false;
         }
 
         /// <summary>

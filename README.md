@@ -1,6 +1,6 @@
 # FastGithub
 
-![Version](https://img.shields.io/badge/version-2.6.2-blue)
+![Version](https://img.shields.io/badge/version-2.6.3-blue)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-informational)
 ![Framework](https://img.shields.io/badge/.NET-7.0-512BD4)
 ![UI](https://img.shields.io/badge/UI-WPF%20(net45)-9E9E9E)
@@ -98,7 +98,7 @@ Kestrel 反向代理（TLS 中间人 + YARP 转发 + SSH/Git 隧道）
 
 **刷新调度**：同一时刻只允许一轮刷新或后台测速在跑，避免多轮 `ClearCache` 与测速并发互相踩踏。手动 / 启动 / 定时刷新优先级最高，会取消正在进行的自动刷新和后台周期测速后立即执行；请求失败触发的自动刷新不排队（已有刷新在跑时直接跳过），并设 60 秒预算与 90 秒冷却，防止长时间占用网络或抖动期间反复整轮刷新。刷新时 hosts 源拉取与测速并行，最多等 hosts 2.5 秒就开测，慢源超时不再占用刷新预算。
 
-**IP 来源优先级**：在线 hosts 源（默认 `https://raw.hellogithub.com/hosts.json`，JSON 数组格式 `[["ip","domain"],...]`）覆盖的域名**优先使用 hosts 源 IP**，并追加内置候选池（hosts 源经常只给一个 IP，单点一旦被阻断就没有备选）；全部不可用时才回退 DNS；hosts 源未覆盖的域名走 DNS。hosts 匹配支持**通配符向上覆盖**：子域名未直接命中时逐级向上匹配父域名（例如 `github.io` 条目覆盖 `x.github.io`），因此绝大多数域名不再需要 DNS 回退。hosts 源单源超时 6 秒，双源并行合并，慢源超时不影响另一源。
+**IP 来源优先级**：在线 hosts 源（默认 `https://raw.hellogithub.com/hosts.json`，JSON 数组格式 `[["ip","domain"],...]`）覆盖的域名**优先使用 hosts 源 IP**，并追加内置候选池（hosts 源经常只给一个 IP，单点一旦被阻断就没有备选）；全部不可用时才回退 DNS；hosts 源未覆盖的域名走 DNS。hosts 匹配支持**通配符向上覆盖**：仅对显式通配父域名（`github.io`）做向上匹配（覆盖 `x.github.io`），其余子域名未精确命中时走 DNS 回退（避免 `uploads.github.com` 之类独立子服务误用 `github.com` 的 IP），因此绝大多数域名不再需要 DNS 回退。hosts 源单源超时 6 秒，双源并行合并，慢源超时不影响另一源。
 
 **DNS 回退**：先问本地 `dnscrypt-proxy`（加密 DNS，限时 1.5 秒，有结果就不再等公共 DNS）；无结果再并行查询 `FallbackDns`（223.5.5.5 / 210.2.4.8 / 180.76.76.76 / 119.29.29.29 / 8.8.8.8，单次查询限时 2.5 秒）。公共 DNS 可用性探测同样并行。解析结果与候选池**只保留 IPv4**，IPv6 地址在 DNS 解析、历史快照加载、候选合并三处统一剔除（本机 IPv6 入口不可达，保留只会让探测和请求白等超时）。
 
@@ -537,6 +537,15 @@ powershell -ExecutionPolicy Bypass -File .\tools\Update-FastGithubIp.ps1 -Root E
 ---
 
 ## 更新日志
+
+### v2.6.3 (2026-12-22)
+
+**hosts 通配匹配修复版**：解决「GitHub 上传发行版附件必失败」的问题。
+
+修复：
+
+- **hosts 向上匹配范围收窄**：v2.6.1 引入的 hosts 通配向上匹配会把 `github.com` 条目的 IP 套用到 `uploads.github.com` 等独立子服务上；该域名真实地址为 `20.205.243.161`，打到 `github.com` 的 IP 会返回 301 重定向到 `github.com/repos/...`，导致发行版附件上传失败
+- 现仅对显式通配父域名（当前为 `github.io`，覆盖 `*.github.io`）做向上匹配，其余子域名未精确命中时照常走 DNS 回退
 
 ### v2.6.2 (2026-12-16)
 
