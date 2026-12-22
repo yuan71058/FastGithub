@@ -2,20 +2,21 @@
 
 发布日期：2026-12-22
 
-本版本为 **探测校验与无管理员降级版**：实现 P0/P1/P2 三组能力——HTTP 响应层校验与假边缘拉黑、候选池按域名族隔离、GitHub 官方 IP 段同步、网段分散取样、请求阶段首字节/吞吐超时切换候选、IPv6 路由闸门与 raw/pages IPv6 候选、无管理员 PAC 降级模式、升级包签名校验。
+本版本为 **探测校验、无管理员降级与源码 zip 修复版**：实现 P0/P1/P2 三组能力——HTTP 响应层校验与假边缘拉黑、候选池按域名族隔离、GitHub 官方 IP 段同步、网段分散取样、请求阶段首字节/吞吐超时切换候选、IPv6 路由闸门与 raw/pages IPv6 候选、无管理员 PAC 降级模式、升级包签名校验；同时修复「下载源码为 zip 跳转 404」的问题。
 
 ## 更新内容
 
 ### P0：探测校验与候选池隔离
 
 - **HTTP 响应层校验**：TCP+TLS 握手成功后按域名族继续校验 HTTP 响应：
-  - GitHub 网页族（`github.com`、`www.github.com`、`gist.github.com`、`codeload.github.com`、`githubstatus.com`）：`GET /` 返回 2xx/3xx/429 视为正常，其余 4xx/5xx 判定为假边缘。
+  - GitHub 网页族（`github.com`、`www.github.com`、`gist.github.com`、`githubstatus.com`）：`GET /` 返回 2xx/3xx/429 视为正常，其余 4xx/5xx 判定为假边缘。
   - `api.github.com`：`GET /meta` 返回 2xx/429 视为正常，3xx/4xx/5xx 判定为假边缘，避免错误边缘把 `/meta` 301 跳转到 `github.com/meta`。
+  - `codeload.github.com`：`HEAD /octocat/Hello-World/zip/refs/heads/master` 仅 200/429 视为正常，301/302/404/5xx 判定为假边缘，避免源码 zip 请求被 301 到 `github.com/.../zip/` 后返回 404。
   - `uploads.github.com`：`POST /` 返回 301 或 5xx 判定为假边缘，2xx/3xx/4xx（非 301）视为正常。
   - `raw.githubusercontent.com` 等用户内容、`githubassets` 与 Pages 族只做 TLS 校验，不因根路径状态码误杀。
   - HTTP 校验超时只降级为 TLS 可用，不拉黑。
 - **假边缘短期拉黑 15 分钟**：按「域名+IP」记录，不随手动刷新清空。
-- **候选池按域名族隔离**：新增 `HostFamilies` 分类，主站、`*.githubusercontent.com`、`*.githubassets.com`、`*.github.io`、`uploads.github.com` 各自使用独立种子；探测缓存与失败拉黑也按域名隔离，避免同一 IP 在不同域名族间互相污染。
+- **候选池按域名族隔离**：新增 `HostFamilies` 分类，主站、`*.githubusercontent.com`、`*.githubassets.com`、`*.github.io`、`uploads.github.com` 各自使用独立种子；`codeload.github.com` 不使用会混入主站 IP 的第三方 hosts 源；探测缓存与失败拉黑也按域名隔离，避免同一 IP 在不同域名族间互相污染。
 
 ### P1：官方 IP 段、网段分散与请求阶段超时
 
@@ -30,10 +31,19 @@
 - **升级包签名校验**：发布目录附带 `SHA256SUMS.txt` 与 `SHA256SUMS.txt.sig`（RSA-2048 + SHA-256）；托盘菜单新增「校验升级包」，选择 zip 后自动校验校验文件签名与包 SHA-256。
   - 项目内提供 `tools/sign-release.ps1`（签名，使用本地私钥 `tools/release-signing.key.xml`，已加入 `.gitignore` 不提交）与 `tools/verify-release.ps1`（使用公钥复核）。
 
+### 源码 zip 下载 404 修复
+
+GitHub 源码 zip 的真实下载链路为：`github.com/<owner>/<repo>/archive/refs/heads/<branch>.zip` 返回 302 跳转到 `codeload.github.com/<owner>/<repo>/zip/refs/heads/<branch>`；`codeload.github.com` 只有专用边缘 IP 能提供归档下载，若请求落到 `github.com` 主站边缘 IP，会被 301 到 `github.com/<owner>/<repo>/zip/refs/heads/<branch>`，该地址不存在，最终返回 404。
+
+- **原因**：`codeload.github.com` 的正确边缘与错误边缘对根路径 `GET /` 都返回 301 到 `github.com`，无法用 Web 族根路径判据区分；同时第三方 hosts 源会把主站 IP 填到 codeload 下。
+- **修复**：codeload 改用真实归档路径 `HEAD /octocat/Hello-World/zip/refs/heads/master` 探测（仅 200/429 通过，301/302/404/5xx 判假边缘并拉黑 15 分钟）；不再使用第三方 hosts 源，候选改为 DNS 加已验证边缘种子 `20.205.243.165`、`20.6.7.16`、`57.155.223.241`、`20.247.166.65`，并移除错误主站种子 `20.27.177.113`、`20.26.156.215`。
+- **实测**：修复前 `https://github.com/yuan71058/update-channel/archive/refs/heads/main.zip` 经代理最终 404；修复后最终 200，落在 `https://codeload.github.com/yuan71058/update-channel/zip/refs/heads/main`，真实归档可正常下载。
+- **注意**：`https://github.com/<owner>/<repo>/zip/refs/heads/<branch>` 不是 GitHub 的合法地址（始终 404），正确入口是 `https://github.com/<owner>/<repo>/archive/refs/heads/<branch>.zip`；如果之前访问过错误边缘，浏览器可能缓存了 codeload 的 301 跳转，升级后清除 `codeload.github.com` 缓存或使用无痕窗口重试即可。
+
 ## 升级说明
 
 - 直接覆盖运行目录下的 `fastgithub.exe`、`FastGithub.UI.exe` 与 `README.md`，重启 `FastGithub.UI.exe` 即可。
-- 版本号：2.6.3 → **2.7**；`ipaddresses.json` 带版本校验，旧快照会自动失效并重新解析。
+- 版本号：2.6.3 → **2.7**；`ipaddresses.json` 带版本与快照格式修订标记，旧快照会自动失效并重新解析，避免旧 codeload 错误候选残留。
 - 管理员模式继续使用 DNS/TCP 透明拦截；非管理员模式自动切换为本地 HTTP 代理 + PAC，无需安装驱动。
 - 下载升级包后建议同时下载 `SHA256SUMS.txt` 与 `SHA256SUMS.txt.sig`，在托盘菜单「校验升级包」中校验后再覆盖。
 
@@ -46,7 +56,7 @@
 |---|---|---|
 | Windows x64（含 UI） | `fastgithub_win-x64.zip` | 17.38 MB |
 | Linux x64 | `fastgithub_linux-x64.zip` | 16.75 MB |
-| Linux arm64 | `fastgithub_linux-arm64.zip` | 16.02 MB |
+| Linux arm64 | `fastgithub_linux-arm64.zip` | 16.03 MB |
 | macOS x64 | `fastgithub_osx-x64.zip` | 16.77 MB |
 | macOS arm64 | `fastgithub_osx-arm64.zip` | 16.14 MB |
 

@@ -462,13 +462,22 @@ namespace FastGithub.DomainResolve
         /// <param name="host"></param>
         /// <param name="cancellationToken"></param>
         /// <returns></returns>
+        private const string codeloadProbePath = "/octocat/Hello-World/zip/refs/heads/master";
+
         private static async Task<HttpProbeResult> ProbeHttpAsync(SslStream sslStream, string host, CancellationToken cancellationToken)
         {
             var family = HostFamilies.Get(host);
             var isApi = string.Equals(host, "api.github.com", StringComparison.OrdinalIgnoreCase);
+            var isCodeload = string.Equals(host, "codeload.github.com", StringComparison.OrdinalIgnoreCase);
+
+            // codeload 的根路径在正确边缘上也返回 301 到 github.com，不能用根路径区分；
+            // 错误边缘会把真实归档请求 301 到 github.com/<repo>/zip/...（随后 404），
+            // 只有真正的 codeload 边缘会对归档路径返回 200，因此用固定小仓库的 HEAD 校验。
             var request = family == GithubHostFamily.Uploads
                 ? $"POST / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: FastGithub-Probe/1.0\r\nAccept: */*\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                : $"GET {(isApi ? "/meta" : "/")} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: FastGithub-Probe/1.0\r\nAccept: */*\r\nConnection: close\r\n\r\n";
+                : isCodeload
+                    ? $"HEAD {codeloadProbePath} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: FastGithub-Probe/1.0\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+                    : $"GET {(isApi ? "/meta" : "/")} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: FastGithub-Probe/1.0\r\nAccept: */*\r\nConnection: close\r\n\r\n";
 
             try
             {
@@ -512,6 +521,23 @@ namespace FastGithub.DomainResolve
                     return statusCode >= 200 && statusCode < 500
                         ? HttpProbeResult.Ok
                         : HttpProbeResult.Inconclusive;
+                }
+
+                if (isCodeload == true)
+                {
+                    // 真正的 codeload 边缘对归档路径返回 200/429；
+                    // 301/302（跳到 github.com/.../zip/）、404 或 5xx 都是错误边缘
+                    if (statusCode == 200 || statusCode == 429)
+                    {
+                        return HttpProbeResult.Ok;
+                    }
+
+                    if (statusCode >= 300 && statusCode < 600)
+                    {
+                        return HttpProbeResult.BadEdge;
+                    }
+
+                    return HttpProbeResult.Inconclusive;
                 }
 
                 if (isApi == true)

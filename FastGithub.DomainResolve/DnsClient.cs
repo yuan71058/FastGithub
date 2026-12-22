@@ -89,8 +89,9 @@ namespace FastGithub.DomainResolve
             ["codeload.github.com"] = new[]
             {
                 IPAddress.Parse("20.205.243.165"),
-                IPAddress.Parse("20.27.177.113"),
-                IPAddress.Parse("20.26.156.215"),
+                IPAddress.Parse("20.6.7.16"),
+                IPAddress.Parse("57.155.223.241"),
+                IPAddress.Parse("20.247.166.65"),
             },
             // 发行版附件上传入口：与 github.com 不是同一组边缘IP，不能复用 github.com 的地址
             ["uploads.github.com"] = new[]
@@ -179,8 +180,12 @@ namespace FastGithub.DomainResolve
         {
             var hashSet = new HashSet<IPAddress>();
 
+            // 在线hosts源会把 github.com 主站边缘IP混入 codeload.github.com，
+            // 这些IP对归档路径会301到 github.com/.../zip/ 导致404；codeload 不使用 hosts 源，改走 DNS 与已验证种子
+            var useHosts = string.Equals(endPoint.Host, "codeload.github.com", StringComparison.OrdinalIgnoreCase) == false;
+
             // 在线hosts源覆盖的域名优先使用hosts源提供的IP
-            if (this.hostsService.TryGetAddresses(endPoint.Host, out var hostsAddresses) && hostsAddresses.Count > 0)
+            if (useHosts == true && this.hostsService.TryGetAddresses(endPoint.Host, out var hostsAddresses) && hostsAddresses.Count > 0)
             {
                 foreach (var address in hostsAddresses)
                 {

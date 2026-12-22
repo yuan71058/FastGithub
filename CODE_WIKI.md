@@ -170,13 +170,13 @@ Program.Main()
 | 类 | 职责 |
 |----|------|
 | `DnscryptProxy` | 管理 dnscrypt-proxy 子进程（加密 DNS 代理） |
-| `DnsClient` | DNS 查询客户端：优先本地 dnscrypt-proxy（1.5s 限时），无结果再并行查 FallbackDns（2.5s 限时）；DNS 结果只取 IPv4；同一 DNS 连续 3 次失败熔断 5 分钟。种子候选按 `HostFamilies` 分池：主站/API用固定种子与 `GitHubMetaService` 官方段；`*.githubusercontent.com` / `*.githubassets.com` / `*.github.io` 附加各自 Fastly 边缘 IP（185.199.108~111.x）；raw/用户内容与 Pages 族在 IPv6 路由可用时追加 `2606:50c0:8000~8003::154/153`；`uploads.github.com` 独立种子为 20.205.243.161 / 140.82.112.14 / 140.82.113.14 |
+| `DnsClient` | DNS 查询客户端：优先本地 dnscrypt-proxy（1.5s 限时），无结果再并行查 FallbackDns（2.5s 限时）；DNS 结果只取 IPv4；同一 DNS 连续 3 次失败熔断 5 分钟。种子候选按 `HostFamilies` 分池：主站/API用固定种子与 `GitHubMetaService` 官方段；`*.githubusercontent.com` / `*.githubassets.com` / `*.github.io` 附加各自 Fastly 边缘 IP（185.199.108~111.x）；raw/用户内容与 Pages 族在 IPv6 路由可用时追加 `2606:50c0:8000~8003::154/153`；`uploads.github.com` 独立种子为 20.205.243.161 / 140.82.112.14 / 140.82.113.14；`codeload.github.com` 不走第三方 hosts 源，只用 DNS 与已验证边缘种子 20.205.243.165 / 20.6.7.16 / 57.155.223.241 / 20.247.166.65 |
 | `HostFamilies` / `Ipv6Support` | 域名族分类（Web/UserContent/Assets/Pages/Uploads/Other）与 IPv6 路由闸门（UDP 路由探测，5分钟缓存） |
 | `GitHubMetaService` | 每 6 小时直连 `https://api.github.com/meta` 同步官方网段，解析 /32 与 /24~/30 的可用 IPv4 候选，缓存到 `githubmeta.txt`，仅注入主站/API/Pages 族 |
 | `DomainResolver` | 高层域名解析器，带缓存、测速与刷新互斥（同一时刻只跑一轮刷新/测速）；候选合并按域名族过滤 IPv6/假边缘/失败 IP；`ReportFailure(endPoint, address)` 只影响该域名候选池；缓存全部被过滤时回退 DnsClient 重新获取候选 |
 | `HostsService` | 在线 hosts 源（双源并行合并，单源超时 6s，原子替换映射）；仅对显式通配父域名（`github.io`）做向上覆盖（`github.io` 覆盖 `*.github.io`） |
-| `IPAddressService` | 探测：TCP + TLS（共用 4s 超时）后按域名族做 HTTP 响应层校验（Web：`GET /` 2xx/3xx/429 通过；`api.github.com`：`GET /meta` 2xx/429 通过；Uploads：`POST /` 非301/非5xx 通过；raw/pages 只验TLS）；假边缘拉黑 15 分钟；探测缓存按「域名+IP」隔离；候选超 16 个按 /24（IPv6 /48）网段分散取样；请求失败 IP 按域名拉黑 30s；全局探测并发上限 16（`SemaphoreSlim`） |
-| `PersistenceService` | 将已解析端点持久化到 `dnsendpoints.json`，已验证 IP 持久化到 `ipaddresses.json`（带 `ipaddresses.version` 版本隔离） |
+| `IPAddressService` | 探测：TCP + TLS（共用 4s 超时）后按域名族做 HTTP 响应层校验（Web：`GET /` 2xx/3xx/429 通过；`api.github.com`：`GET /meta` 2xx/429 通过；`codeload.github.com`：`HEAD /octocat/Hello-World/zip/refs/heads/master` 仅 200/429 通过，301/302/404/5xx 判假边缘；Uploads：`POST /` 非301/非5xx 通过；raw/pages 只验TLS）；假边缘拉黑 15 分钟；探测缓存按「域名+IP」隔离；候选超 16 个按 /24（IPv6 /48）网段分散取样；请求失败 IP 按域名拉黑 30s；全局探测并发上限 16（`SemaphoreSlim`） |
+| `PersistenceService` | 将已解析端点持久化到 `dnsendpoints.json`，已验证 IP 持久化到 `ipaddresses.json`（`ipaddresses.version` 为程序集版本加快照格式修订标记 `codeload-probe-1`，旧快照自动失效） |
 | `DomainResolveHostedService` | 后台服务：每 60 秒执行一次 IP 测速，每 1 小时刷新一次在线 hosts 源，每 6 小时同步一次 GitHub 官方 IP 段 |
 | `TomlUtil` | 读写 dnscrypt-proxy 的 TOML 配置文件 |
 

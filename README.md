@@ -79,10 +79,10 @@ Kestrel 反向代理（TLS 中间人 + YARP 转发 + SSH/Git 隧道）
 上游服务器（github.com 等，最优 IP）
 ```
 
-**IP 选路**：后台服务每 60 秒对已知 IP 做两段探测——**TCP 连接 + TLS 握手**（共用 4 秒超时），之后按域名族继续做 **HTTP 响应层校验**：GitHub 网页族接受 `GET /` 的 2xx/3xx/429，`api.github.com` 要求 `GET /meta` 返回 2xx/429，`uploads.github.com` 用 `POST /` 排除 301 与 5xx，raw/用户内容与 Pages 族只验 TLS；全部通过才进入延迟排序（时延只算 TCP+TLS），按延迟升序返回，结果持久化到 `ipaddresses.json`。
+**IP 选路**：后台服务每 60 秒对已知 IP 做两段探测——**TCP 连接 + TLS 握手**（共用 4 秒超时），之后按域名族继续做 **HTTP 响应层校验**：GitHub 网页族接受 `GET /` 的 2xx/3xx/429，`api.github.com` 要求 `GET /meta` 返回 2xx/429，`codeload.github.com` 用 `HEAD /octocat/Hello-World/zip/refs/heads/master` 要求 200/429（错误边缘会 301/302 到 `github.com/.../zip/` 导致源码 zip 404），`uploads.github.com` 用 `POST /` 排除 301 与 5xx，raw/用户内容与 Pages 族只验 TLS；全部通过才进入延迟排序（时延只算 TCP+TLS），按延迟升序返回，结果持久化到 `ipaddresses.json`。
 
 > [!IMPORTANT]
-> 只测 TCP 甚至只测 TLS 都不够。被干扰的 IP 可能完成握手后返回错误站点：`uploads.github.com` 的错误边缘会 301 到 `github.com/repos/...`，`api.github.com` 的错误边缘会 301 到 `github.com/meta`。因此探测先以 TLS 作门槛，再按域名族校验 HTTP 状态码；确认走错站点的假边缘 IP 按「域名+IP」拉黑 15 分钟，不随刷新清空。
+> 只测 TCP 甚至只测 TLS 都不够。被干扰的 IP 可能完成握手后返回错误站点：`uploads.github.com` 的错误边缘会 301 到 `github.com/repos/...`，`api.github.com` 的错误边缘会 301 到 `github.com/meta`，`codeload.github.com` 的错误边缘会把源码 zip 请求 301 到 `github.com/.../zip/` 并最终 404。因此探测先以 TLS 作门槛，再按域名族校验 HTTP 状态码或真实归档响应；确认走错站点的假边缘 IP 按「域名+IP」拉黑 15 分钟，不随刷新清空。
 
 失败恢复分四层：
 
@@ -99,11 +99,11 @@ Kestrel 反向代理（TLS 中间人 + YARP 转发 + SSH/Git 隧道）
 
 **刷新调度**：同一时刻只允许一轮刷新或后台测速在跑，避免多轮 `ClearCache` 与测速并发互相踩踏。手动 / 启动 / 定时刷新优先级最高，会取消正在进行的自动刷新和后台周期测速后立即执行；请求失败触发的自动刷新不排队（已有刷新在跑时直接跳过），并设 60 秒预算与 90 秒冷却，防止长时间占用网络或抖动期间反复整轮刷新。刷新时 hosts 源拉取与测速并行，最多等 hosts 2.5 秒就开测，慢源超时不再占用刷新预算。
 
-**IP 来源优先级**：在线 hosts 源（默认 `https://raw.hellogithub.com/hosts.json`，JSON 数组格式 `[["ip","domain"],...]`）覆盖的域名**优先使用 hosts 源 IP**，并追加内置候选池与官方 meta 候选（hosts 源经常只给一个 IP，单点一旦被阻断就没有备选）；hosts 与内置候选都不可用时才回退 DNS；hosts 源未覆盖的域名走 DNS。候选池按域名族隔离：`HostFamilies` 将域名分为 Web、UserContent、Assets、Pages、Uploads、Other，`uploads.github.com` 使用独立种子，不混用主站或 meta 候选。hosts 匹配只对显式通配父域名（`github.io`）做向上匹配（覆盖 `x.github.io`），其余子域名未精确命中时走 DNS 回退（避免 `uploads.github.com` 误用 `github.com` 的 IP）。hosts 源单源超时 6 秒，双源并行合并，慢源超时不影响另一源。
+**IP 来源优先级**：在线 hosts 源（默认 `https://raw.hellogithub.com/hosts.json`，JSON 数组格式 `[["ip","domain"],...]`）覆盖的域名**优先使用 hosts 源 IP**，并追加内置候选池与官方 meta 候选（hosts 源经常只给一个 IP，单点一旦被阻断就没有备选）；hosts 与内置候选都不可用时才回退 DNS；hosts 源未覆盖的域名走 DNS。`codeload.github.com` 例外：第三方 hosts 源会把 `github.com` 主站边缘 IP 混入该域名，导致源码 zip 跳转 404，因此不走 hosts 源，只使用 DNS 与已验证的 codeload 边缘种子。候选池按域名族隔离：`HostFamilies` 将域名分为 Web、UserContent、Assets、Pages、Uploads、Other，`uploads.github.com` 使用独立种子，不混用主站或 meta 候选。hosts 匹配只对显式通配父域名（`github.io`）做向上匹配（覆盖 `x.github.io`），其余子域名未精确命中时走 DNS 回退（避免 `uploads.github.com` 误用 `github.com` 的 IP）。hosts 源单源超时 6 秒，双源并行合并，慢源超时不影响另一源。
 
 **DNS 回退**：先问本地 `dnscrypt-proxy`（加密 DNS，限时 1.5 秒，有结果就不再等公共 DNS）；无结果再并行查询 `FallbackDns`（223.5.5.5 / 210.2.4.8 / 180.76.76.76 / 119.29.29.29 / 8.8.8.8，单次查询限时 2.5 秒）。公共 DNS 可用性探测同样并行。DNS 查询结果只取 IPv4；IPv6 通过 UDP 路由探测判断本机出网能力（5 分钟缓存），仅在具备 IPv6 路由时对 raw/用户内容与 Pages 族加入受控 IPv6 种子（`2606:50c0:8000~8003::154/153`），主站、上传入口与无 IPv6 路由主机统一剔除 IPv6。
 
-**内置候选与官方网段**：`github.com` / `api.github.com` / `gist.github.com` / `codeload.github.com` 有固定官方入口种子，并合并从 `https://api.github.com/meta` 同步的官方网段（启动后及每 6 小时刷新一次，缓存到 `githubmeta.txt`，仅注入主站/API 与 Pages 族）；`uploads.github.com` 使用独立种子 `20.205.243.161` / `140.82.112.14` / `140.82.113.14`。Fastly 托管的域名另有内置候选池：`*.githubusercontent.com` 追加 `185.199.108~111.133` 与通用 Fastly anycast（`151.101.{1,65,129,193}.194`）；`github.githubassets.com` 追加 `185.199.108~111.154` 与 anycast；`*.github.io` 追加 `185.199.108~111.153` 与 anycast。所有候选同样要经过 TCP+TLS 与对应域名族的 HTTP 校验才会被选中，单个边缘 IP 失效时自动切到其它候选。
+**内置候选与官方网段**：`github.com` / `api.github.com` / `gist.github.com` / `codeload.github.com` 有固定官方入口种子，并合并从 `https://api.github.com/meta` 同步的官方网段（启动后及每 6 小时刷新一次，缓存到 `githubmeta.txt`，仅注入主站/API 与 Pages 族）；`codeload.github.com` 种子为 `20.205.243.165` / `20.6.7.16` / `57.155.223.241` / `20.247.166.65`；`uploads.github.com` 使用独立种子 `20.205.243.161` / `140.82.112.14` / `140.82.113.14`。Fastly 托管的域名另有内置候选池：`*.githubusercontent.com` 追加 `185.199.108~111.133` 与通用 Fastly anycast（`151.101.{1,65,129,193}.194`）；`github.githubassets.com` 追加 `185.199.108~111.154` 与 anycast；`*.github.io` 追加 `185.199.108~111.153` 与 anycast。所有候选同样要经过 TCP+TLS 与对应域名族的 HTTP 校验才会被选中，单个边缘 IP 失效时自动切到其它候选。
 
 **平台差异**
 
@@ -120,7 +120,7 @@ Kestrel 反向代理（TLS 中间人 + YARP 转发 + SSH/Git 隧道）
 ## 功能特性
 
 - 域名纯净 IP 解析 + IP 测速，自动选择最快线路
-- 可用性以 **TCP + TLS 握手 + 按域名族 HTTP 响应层校验**判定，避免把 TCP/TLS 能通但返回错误站点的假边缘 IP 选为最快；假边缘按「域名+IP」拉黑 15 分钟
+- 可用性以 **TCP + TLS 握手 + 按域名族 HTTP 响应层校验**判定，避免把 TCP/TLS 能通但返回错误站点的假边缘 IP 选为最快；`codeload.github.com` 使用真实源码归档路径校验，避免源码 zip 跳转 404；假边缘按「域名+IP」拉黑 15 分钟
 - 请求阶段失败或慢连接按域名熔断 30 秒，并通过首字节（10s）/读取空闲（12s）/吞吐窗口（10s 至少 4KB）/写入（20s）看门狗中断切换候选；GET/HEAD/OPTIONS 最多重试 3 次
 - 出站连接在 14 秒预算内多轮重枚举候选重试，单 IP 握手超时 4 秒，抖动线路下不直接 502
 - GitHub 核心域名（github / api / gist / codeload）内置候选 IP 池兜底，并每 6 小时同步 `api.github.com/meta` 官方网段；Fastly 托管的 `*.githubusercontent.com`、`github.githubassets.com`、`*.github.io` 追加 185.199.x 与通用 anycast 候选；`uploads.github.com` 使用独立边缘种子
@@ -128,7 +128,7 @@ Kestrel 反向代理（TLS 中间人 + YARP 转发 + SSH/Git 隧道）
 - IPv6 路由闸门：仅 raw/用户内容与 Pages 族在本机具备 IPv6 出网路由时启用 IPv6 种子，主站/上传入口保持 IPv4
 - Windows 非管理员自动降级为本地 HTTP 代理 + PAC 模式（不加载 WinDivert 驱动，退出时恢复原代理设置），管理员可用 `FASTGITHUB_PAC_FALLBACK=1` 强制验证
 - 升级包签名与校验：`SHA256SUMS.txt` + RSA-2048 签名，托盘「校验升级包」先验签再比对 zip 的 SHA-256
-- 在线 hosts 源解析：覆盖的域名优先使用 hosts 源 IP 并追加内置候选，未覆盖的走 DNS 回退；支持通配符向上覆盖（仅 `github.io` 覆盖 `*.github.io`）
+- 在线 hosts 源解析：覆盖的域名优先使用 hosts 源 IP 并追加内置候选，未覆盖的走 DNS 回退；`codeload.github.com` 不使用第三方 hosts 源（避免混入主站边缘 IP）；支持通配符向上覆盖（仅 `github.io` 覆盖 `*.github.io`）
 - DNS 回退并行查询：优先本地 dnscrypt-proxy，无结果再并行问公共 DNS；DNS 结果只取 IPv4，IPv6 仅按上述路由闸门对受控种子启用
 - 刷新与后台测速互斥：手动刷新会抢占自动刷新/后台测速，自动刷新有 60 秒预算、90 秒冷却且不排队；hosts 拉取与测速并行，不阻塞刷新
 - 全局探测并发上限 16，避免刷新探测本身把拥塞线路打垮
@@ -564,18 +564,23 @@ powershell -ExecutionPolicy Bypass -File .\tools\Update-FastGithubIp.ps1 -Root E
 
 ### v2.7 (2026-12-22)
 
-**探测校验与无管理员降级版**：按域族隔离候选池和 HTTP 响应层校验，接入 GitHub 官方 IP 段，并对请求阶段增加首字节/吞吐看门狗、IPv6 路由闸门、PAC 降级模式和升级包签名校验。
+**探测校验、无管理员降级与源码 zip 修复版**：按域族隔离候选池和 HTTP 响应层校验，接入 GitHub 官方 IP 段，并对请求阶段增加首字节/吞吐看门狗、IPv6 路由闸门、PAC 降级模式和升级包签名校验；同时修复「下载源码为 zip 跳转 404」的问题。
 
 新增与改进：
 
-- **P0 HTTP 响应层校验与假边缘拉黑**：探测在 TCP+TLS 握手后按域名族继续校验 HTTP 响应——GitHub 网页族（`github.com`、`www.github.com`、`gist.github.com`、`codeload.github.com`、`githubstatus.com`）只接受 `GET /` 的 2xx/3xx/429；`api.github.com` 用 `GET /meta`，2xx/429 才通过，避免错误边缘把 `/meta` 301 跳转到 `github.com/meta`；`uploads.github.com` 用 `POST /` 校验，返回 301 或 5xx 判定为假边缘；`raw.githubusercontent.com` 等用户内容与 Pages 族只做 TLS 校验。状态码证明走错站点的 IP 拉黑 15 分钟，探测缓存按「域名+IP」隔离，避免同一 IP 在不同域名族间互相污染
-- **P0 候选池按域名族隔离**：主站、`*.githubusercontent.com`、`*.githubassets.com`、`*.github.io`、`uploads.github.com` 各自使用独立内置种子；`uploads.github.com` 不再混用主站或 meta 候选；新增 `HostFamilies` 统一分类
+- **P0 HTTP 响应层校验与假边缘拉黑**：探测在 TCP+TLS 握手后按域名族继续校验 HTTP 响应——GitHub 网页族（`github.com`、`www.github.com`、`gist.github.com`、`githubstatus.com`）只接受 `GET /` 的 2xx/3xx/429；`api.github.com` 用 `GET /meta`，2xx/429 才通过，避免错误边缘把 `/meta` 301 跳转到 `github.com/meta`；`codeload.github.com` 用 `HEAD /octocat/Hello-World/zip/refs/heads/master`，仅 200/429 通过，错误边缘的 301/302/404/5xx 判为假边缘；`uploads.github.com` 用 `POST /` 校验，返回 301 或 5xx 判定为假边缘；`raw.githubusercontent.com` 等用户内容与 Pages 族只做 TLS 校验。状态码证明走错站点的 IP 拉黑 15 分钟，探测缓存按「域名+IP」隔离，避免同一 IP 在不同域名族间互相污染
+- **P0 候选池按域名族隔离**：主站、`*.githubusercontent.com`、`*.githubassets.com`、`*.github.io`、`uploads.github.com` 各自使用独立内置种子；`uploads.github.com` 不再混用主站或 meta 候选；`codeload.github.com` 不使用会混入主站 IP 的第三方 hosts 源，改为 DNS 加已验证 codeload 边缘种子 `20.205.243.165` / `20.6.7.16` / `57.155.223.241` / `20.247.166.65`；新增 `HostFamilies` 统一分类
 - **P1 官方 IP 段同步**：后台从 `https://api.github.com/meta` 同步官方网段（6 小时一次，失败保留旧数据），解析出可直接探测的 IPv4 候选并只注入主站/API 与 Pages 族；缓存写入 `githubmeta.txt`
 - **P1 网段分散取样**：单域名候选超过 16 个时按 /24（IPv6 按 /48）网段轮流取样，避免探测集中在同一网段
 - **P1 请求阶段首字节/吞吐超时**：新增 `RequestWatchdogStream`，首字节超过 10 秒、读取空闲超过 12 秒或 10 秒窗口内不足 4KB 即中断当前连接并上报该候选失败；GET/HEAD/OPTIONS 安全方法由反向代理自动切换下一个候选重试
 - **P2 IPv6 路由闸门与 raw/pages IPv6 候选**：通过 UDP 路由探测判断本机是否有 IPv6 出网能力；只有 raw/用户内容与 Pages 族且在具备 IPv6 路由时才加入 `2606:50c0:8000~8003::154/153` IPv6 候选，主站与上传入口保持 IPv4
 - **P2 无管理员 PAC 降级模式**：Windows 未以管理员运行时不再加载 WinDivert 驱动，改为监听本地 HTTP 代理（默认 `127.0.0.1:38457`）并通过 `/proxy.pac` 提供 PAC；后台自动设置当前用户的 `AutoConfigURL`（退出时恢复原代理设置），CA 证书在无权限写入本机存储时退回到当前用户受信任根。可用环境变量 `FASTGITHUB_PAC_FALLBACK=1` 在管理员环境强制验证该模式
 - **P2 升级包签名校验**：发布目录生成 `SHA256SUMS.txt` 与 `SHA256SUMS.txt.sig`（RSA-2048/SHA-256，`tools/sign-release.ps1` 签名，`tools/verify-release.ps1` 校验）；托盘菜单新增「校验升级包」，选中 zip 后自动校验同目录的校验文件签名与包 SHA-256
+
+修复：
+
+- **codeload 源码 zip 下载 404**：`codeload.github.com` 根路径在正确与错误边缘上都会 301 到 `github.com`，原 Web 族 `GET /` 校验无法区分，导致主站边缘 IP 被当成 codeload 可用候选，源码 zip 请求被 301 到 `github.com/.../zip/...` 后返回 404；现改用真实归档路径探测并移除错误的主站种子 `20.27.177.113`、`20.26.156.215`。注意 `github.com/<owner>/<repo>/zip/refs/heads/<branch>` 本身是无效路径（始终 404），正确入口为 `github.com/<owner>/<repo>/archive/refs/heads/<branch>.zip`；若浏览器缓存过旧的 301 跳转，需清除 `codeload.github.com` 缓存或使用无痕窗口重试
+- **候选快照失效**：`ipaddresses.version` 增加快照格式修订标记，即使版本号保持 2.7，旧快照也会自动失效并重新探测
 
 ### v2.6.3 (2026-12-22)
 
