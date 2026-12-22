@@ -16,23 +16,30 @@ namespace FastGithub.UI
     {
         private readonly System.Windows.Forms.NotifyIcon notifyIcon;
         private readonly DispatcherTimer autoRefreshTimer;
+        private readonly DispatcherTimer autoUpdateTimer;
         private const string FASTGITHUB_UI = "FastGithub.UI";
-        private const string RELEASES_URI = "https://gitee.com/yuan71058/fast-github/releases";
 
         /// <summary>
         /// 启动后自动更新IP前的等待时间，留出后端加载驱动与首轮初始化的时间
         /// </summary>
         private static readonly TimeSpan startupRefreshDelay = TimeSpan.FromSeconds(15d);
 
+        /// <summary>
+        /// 启动后自动检查更新的等待时间
+        /// </summary>
+        private static readonly TimeSpan startupUpdateDelay = TimeSpan.FromSeconds(30d);
+
+        /// <summary>
+        /// 后台自动检查更新的间隔
+        /// </summary>
+        private static readonly TimeSpan autoUpdateInterval = TimeSpan.FromHours(12d);
+
         public MainWindow()
         {
             InitializeComponent();
 
-            var upgrade = new System.Windows.Forms.MenuItem("检测更新(&U)");
-            upgrade.Click += (s, e) => Process.Start(RELEASES_URI);
-
-            var verifyUpdate = new System.Windows.Forms.MenuItem("校验升级包(&V)");
-            verifyUpdate.Click += (s, e) => this.VerifyUpdatePackage();
+            var upgrade = new System.Windows.Forms.MenuItem("检查更新(&U)");
+            upgrade.Click += async (s, e) => await UpdateService.RunManualAsync(this);
 
             var refreshIp = new System.Windows.Forms.MenuItem("更新IP(&R)");
             refreshIp.Click += async (s, e) => await IpRefreshService.RunAsync();
@@ -55,7 +62,7 @@ namespace FastGithub.UI
             {
                 Visible = true,
                 Text = FASTGITHUB_UI,
-                ContextMenu = new System.Windows.Forms.ContextMenu(new[] { refreshIp, upgrade, verifyUpdate, settings, exit }),
+                ContextMenu = new System.Windows.Forms.ContextMenu(new[] { refreshIp, upgrade, settings, exit }),
                 Icon = System.Drawing.Icon.ExtractAssociatedIcon(System.Windows.Forms.Application.ExecutablePath)
             };
 
@@ -71,12 +78,17 @@ namespace FastGithub.UI
 
             // 托盘气泡会先判断设置里的开关，所以先把订阅挂上再触发任何刷新
             IpRefreshService.Reported += this.OnRefreshReported;
+            UpdateService.Reported += this.OnUpdateReported;
             // ApplicationSettingsBase 的 PropertyChanged 是显式实现，必须转成接口再订阅
             ((INotifyPropertyChanged)Properties.Settings.Default).PropertyChanged += this.OnSettingChanged;
 
             this.autoRefreshTimer = new DispatcherTimer();
             this.autoRefreshTimer.Tick += async (s, e) => await this.OnAutoRefreshTickAsync();
             this.ResetAutoRefreshTimer();
+
+            this.autoUpdateTimer = new DispatcherTimer();
+            this.autoUpdateTimer.Tick += async (s, e) => await this.OnAutoUpdateTickAsync();
+            this.ResetAutoUpdateTimer();
 
             if (Properties.Settings.Default.StartMinimized)
             {
@@ -132,6 +144,77 @@ namespace FastGithub.UI
         }
 
         /// <summary>
+        /// 自动检查更新间隔到点
+        /// </summary>
+        private async Task OnAutoUpdateTickAsync()
+        {
+            if (Properties.Settings.Default.AutoUpdate == false)
+            {
+                this.autoUpdateTimer.Stop();
+                return;
+            }
+
+            // 首次启动等待结束后切到固定间隔
+            this.autoUpdateTimer.Interval = autoUpdateInterval;
+            if (UpdateService.IsRunning == true)
+            {
+                return;
+            }
+
+            await this.RunAutoUpdateAsync();
+        }
+
+        /// <summary>
+        /// 后台静默检查更新，发现新版本后自动下载、校验、替换并重启
+        /// </summary>
+        private async Task RunAutoUpdateAsync()
+        {
+            var result = await UpdateService.CheckAndPrepareAsync();
+            if (result.Failed == true)
+            {
+                UpdateService.Log(result.Message);
+                return;
+            }
+            if (result.HasUpdate == false || result.Plan == null)
+            {
+                return;
+            }
+
+            if (Properties.Settings.Default.ShowBalloon == true)
+            {
+                this.notifyIcon.ShowBalloonTip(3000, FASTGITHUB_UI, $"发现新版本 v{result.Version}，正在自动升级并重启…", System.Windows.Forms.ToolTipIcon.Info);
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(1200d));
+            try
+            {
+                UpdateService.LaunchApplyScript(result.Plan);
+                System.Windows.Application.Current.Shutdown();
+            }
+            catch (Exception ex)
+            {
+                UpdateService.Log($"自动升级失败：{ex.Message}");
+                UpdateService.Cleanup(result.Plan);
+                this.ShowStatus($"自动升级失败：{ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// 重建自动检查更新定时器
+        /// </summary>
+        private void ResetAutoUpdateTimer()
+        {
+            this.autoUpdateTimer.Stop();
+            if (Properties.Settings.Default.AutoUpdate == false)
+            {
+                return;
+            }
+
+            this.autoUpdateTimer.Interval = startupUpdateDelay;
+            this.autoUpdateTimer.Start();
+        }
+
+        /// <summary>
         /// 设置项变化时同步定时器
         /// </summary>
         /// <param name="sender"></param>
@@ -142,6 +225,18 @@ namespace FastGithub.UI
             {
                 this.Dispatcher.Invoke(new Action(this.ResetAutoRefreshTimer));
             }
+            else if (e.PropertyName == nameof(Properties.Settings.Default.AutoUpdate))
+            {
+                this.Dispatcher.Invoke(new Action(this.ResetAutoUpdateTimer));
+            }
+        }
+
+        /// <summary>
+        /// 更新过程反馈
+        /// </summary>
+        private void OnUpdateReported(object sender, UpdateEventArgs e)
+        {
+            this.ShowStatus(e.Message);
         }
 
         /// <summary>
@@ -202,37 +297,15 @@ namespace FastGithub.UI
         }
 
         /// <summary>
-        /// 选择升级包并校验签名与SHA-256
-        /// </summary>
-        private void VerifyUpdatePackage()
-        {
-            using var dialog = new System.Windows.Forms.OpenFileDialog
-            {
-                Title = "选择要校验的升级包",
-                Filter = "升级包 (*.zip)|*.zip",
-                CheckFileExists = true
-            };
-            if (dialog.ShowDialog() != System.Windows.Forms.DialogResult.OK)
-            {
-                return;
-            }
-
-            var valid = UpdateVerifier.VerifyPackage(dialog.FileName, out var message);
-            System.Windows.MessageBox.Show(
-                message,
-                "升级包校验",
-                MessageBoxButton.OK,
-                valid ? MessageBoxImage.Information : MessageBoxImage.Warning);
-        }
-
-        /// <summary>
         /// 关闭时
         /// </summary>
         /// <param name="e"></param>
         protected override void OnClosed(EventArgs e)
         {
             this.autoRefreshTimer.Stop();
+            this.autoUpdateTimer.Stop();
             IpRefreshService.Reported -= this.OnRefreshReported;
+            UpdateService.Reported -= this.OnUpdateReported;
             ((INotifyPropertyChanged)Properties.Settings.Default).PropertyChanged -= this.OnSettingChanged;
             this.notifyIcon.Icon = null;
             this.notifyIcon.Dispose();

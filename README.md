@@ -24,7 +24,7 @@ GitHub 加速神器：解决 GitHub 打不开、头像与 Releases 无法加载�
 问题反馈与提交 Issue：<https://gitee.com/yuan71058/fast-github/issues> · <https://github.com/yuan71058/FastGithub/issues>
 
 > [!TIP]
-> 国内网络访问 GitHub 页面经常超时，**下载请优先用 Gitee 发行版**。托盘右键「检测更新」同样指向 Gitee 发行版页面，不会因为 GitHub 打不开而失效。
+> 国内网络访问 GitHub 页面经常超时，**首次下载请优先用 Gitee 发行版**。安装后，托盘右键「检查更新」会直接读取 `yuan71058/update-channel` 的更新清单并在程序内完成下载、校验与升级，不再跳转浏览器，也不依赖 GitHub 页面能否打开。
 
 ---
 
@@ -127,7 +127,8 @@ Kestrel 反向代理（TLS 中间人 + YARP 转发 + SSH/Git 隧道）
 - 候选池按域名族隔离，探测缓存按「域名+IP」隔离；候选超过 16 个时按 /24（IPv6 按 /48）网段分散取样
 - IPv6 路由闸门：仅 raw/用户内容与 Pages 族在本机具备 IPv6 出网路由时启用 IPv6 种子，主站/上传入口保持 IPv4
 - Windows 非管理员自动降级为本地 HTTP 代理 + PAC 模式（不加载 WinDivert 驱动，退出时恢复原代理设置），管理员可用 `FASTGITHUB_PAC_FALLBACK=1` 强制验证
-- 升级包签名与校验：`SHA256SUMS.txt` + RSA-2048 签名，托盘「校验升级包」先验签再比对 zip 的 SHA-256
+- 自动升级：读取 `https://github.com/yuan71058/update-channel` 的 `latest.json` 清单（GitHub 域名自动尝试国内镜像，清单总预算 35 秒），按版本比较后选择 `win-x64` 资产；下载支持 `Range` 断点续传，强制校验 `size` 与 SHA-256；校验通过后由独立 PowerShell 脚本等待进程退出、备份并替换程序文件（保留 `appsettings*` 配置）后自动重启。托盘右键「检查更新」直接执行该流程，设置页可开关「自动检查并安装更新」（默认开启：启动约 30 秒后首次检查，之后每 12 小时一次）
+- 发布签名与校验：发布目录附带 `SHA256SUMS.txt` 与 `SHA256SUMS.txt.sig`（RSA-2048 + SHA-256），可用 `tools/verify-release.ps1` 复核；界面的手动「校验升级包」菜单已移除，自动升级直接校验清单中的 `size` 与 SHA-256
 - 在线 hosts 源解析：覆盖的域名优先使用 hosts 源 IP 并追加内置候选，未覆盖的走 DNS 回退；`codeload.github.com` 不使用第三方 hosts 源（避免混入主站边缘 IP）；支持通配符向上覆盖（仅 `github.io` 覆盖 `*.github.io`）
 - DNS 回退并行查询：优先本地 dnscrypt-proxy，无结果再并行问公共 DNS；DNS 结果只取 IPv4，IPv6 仅按上述路由闸门对受控种子启用
 - 刷新与后台测速互斥：手动刷新会抢占自动刷新/后台测速，自动刷新有 60 秒预算、90 秒冷却且不排队；hosts 拉取与测速并行，不阻塞刷新
@@ -136,7 +137,7 @@ Kestrel 反向代理（TLS 中间人 + YARP 转发 + SSH/Git 隧道）
 - Google CDN 资源替换，解决国外站点 js/css 加载失败
 - HTTPS / HTTP / SSH / Git 协议全支持
 - 开机自启（可选）、启动后最小化（可选）
-- 系统托盘常驻：更新 IP / 检测更新 / 校验升级包 / 设置 / 关闭应用
+- 系统托盘常驻：更新 IP / 检查更新 / 设置 / 关闭应用
 - 托盘「更新IP」仅从在线 hosts 源刷新；无法连接任何 IP 时自动触发完整刷新
 - 实时流量统计与日志查看
 
@@ -258,7 +259,7 @@ docker-compose up -d
 | 菜单项 | 说明 |
 |--------|------|
 | 更新IP(&R) | 请求 `/refresh-ip`，清空 IP 与 DNS 解析缓存后重新测速（优先在线 hosts 源，未覆盖的域名回退 DNS），完成后气泡提示刷新的域名与可用 IP 数量 |
-| 检测更新(&U) | 打开 Releases 页面 |
+| 检查更新(&U) | 直接读取 `yuan71058/update-channel` 的 `latest.json` 检测新版本；有更新时在程序内下载、校验 SHA-256 与大小，确认后自动重启并替换，不打开浏览器 |
 | 设置(&S) | 打开设置窗口，内容与界面「设置」页一致 |
 | 关闭应用(&C) | 退出（会同时结束后端 `fastgithub.exe`） |
 
@@ -273,6 +274,7 @@ docker-compose up -d
 | 启动与运行 | 开机自启 | 写入当前用户的 `Run` 启动项，不需要管理员权限 |
 | | 启动后直接最小化到托盘 | 只在托盘显示图标，左键单击恢复窗口 |
 | | 启动后自动更新一次 IP | 启动约 15 秒后自动刷新，适合经常关机的环境 |
+| | 自动检查并安装更新 | 默认开启：启动约 30 秒后检查 update-channel 更新清单，之后每 12 小时一次；发现新版本自动下载、核对 SHA-256 并重启完成升级 |
 | IP 更新 | 自动更新间隔 | 不自动 / 6 小时 / 12 小时 / 24 小时 / 3 天，到期后台刷新一次 |
 | | 立即更新 IP | 等同托盘「更新IP」，状态栏与「上次更新」会同步显示结果 |
 | | 查看 IP 缓存 | 打开 `ipaddresses.json` |
@@ -280,7 +282,17 @@ docker-compose up -d
 | 加速服务状态 | 运行状态 / 版本 / 内部端口 | 判断后端是否在线，可一键刷新 |
 | 目录与诊断 | 打开日志/配置/程序目录 | 排查问题时的入口 |
 
-> 自动更新默认关闭。开启后每隔设定时间会做一轮完整测速，期间约 10~30 秒占用较多连接，按需开启即可。
+自动更新默认开启，自动 IP 更新默认关闭。开启自动 IP 更新后每隔设定时间会做一轮完整测速，期间约 10~30 秒占用较多连接，按需开启即可。
+
+### 自动升级
+
+- **更新通道**：`https://github.com/yuan71058/update-channel`，默认清单地址 `https://raw.githubusercontent.com/yuan71058/update-channel/main/latest.json`（兜底 `releases/latest/download/latest.json`）；GitHub 域名会自动套用 update-channel 配置的国内镜像，最后回退直连。
+- **检查与安装**：右键托盘「检查更新」或设置页「检查更新」直接检测，不跳转浏览器；有更新时提示更新说明，确认后退出并重启完成替换。自动检查默认开启（启动约 30 秒后首次，之后每 12 小时）。
+- **资产选择**：严格匹配清单中的 `win-x64` 资产（名称含 `win-x64` 兜底），要求 `size` 为正整数、`sha256` 为 64 位十六进制；不支持或不匹配时直接报错，不猜测下载。
+- **下载校验**：优先使用国内镜像并支持 `.part` 断点续传，下载后校验文件大小与 SHA-256，失败会删除损坏文件并尝试下一个候选地址。
+- **替换与回滚**：校验通过后解压到临时目录，运行内置 PowerShell 升级脚本等待 UI、后端与 dnscrypt-proxy 退出；先备份旧文件再覆盖，跳过根目录下的 `appsettings*` 配置；替换失败自动从备份回滚并重新启动旧版本，过程记录在程序目录 `logs/update.log`。
+- **自定义清单（调试）**：设置环境变量 `FASTGITHUB_UPDATE_MANIFEST_URL` 可临时覆盖清单地址。
+- 发布目录仍保留 `SHA256SUMS.txt` 与 `.sig` 供发布前复核，但界面不再提供单独的「校验升级包」菜单。
 
 ### 问答页
 
@@ -512,7 +524,7 @@ v2.7 起每个发行版附带 `SHA256SUMS.txt` 与 `SHA256SUMS.txt.sig`（RSA-20
 .\tools\verify-release.ps1 -Directory .\publish
 ```
 
-托盘菜单「校验升级包」会校验所选 zip 同目录下这两个文件：先验证 `SHA256SUMS.txt` 的签名，再比对 zip 的 SHA-256，两者都通过才提示校验通过。
+发布前仍用同目录的 `SHA256SUMS.txt` 与 `SHA256SUMS.txt.sig` 复核发布包完整性：先验证 `SHA256SUMS.txt` 的签名，再比对 zip 的 SHA-256。界面原有的托盘「校验升级包」菜单已删除；程序内自动升级改为直接校验 update-channel 清单声明的 `size` 与 SHA-256。
 
 ### IP 探测运维脚本
 
@@ -583,7 +595,8 @@ powershell -ExecutionPolicy Bypass -File .\tools\Update-FastGithubIp.ps1 -Root E
 - **P1 请求阶段首字节/吞吐超时**：新增 `RequestWatchdogStream`，首字节超过 10 秒、读取空闲超过 12 秒或 10 秒窗口内不足 4KB 即中断当前连接并上报该候选失败；GET/HEAD/OPTIONS 安全方法由反向代理自动切换下一个候选重试
 - **P2 IPv6 路由闸门与 raw/pages IPv6 候选**：通过 UDP 路由探测判断本机是否有 IPv6 出网能力；只有 raw/用户内容与 Pages 族且在具备 IPv6 路由时才加入 `2606:50c0:8000~8003::154/153` IPv6 候选，主站与上传入口保持 IPv4
 - **P2 无管理员 PAC 降级模式**：Windows 未以管理员运行时不再加载 WinDivert 驱动，改为监听本地 HTTP 代理（默认 `127.0.0.1:38457`）并通过 `/proxy.pac` 提供 PAC；后台自动设置当前用户的 `AutoConfigURL`（退出时恢复原代理设置），CA 证书在无权限写入本机存储时退回到当前用户受信任根。可用环境变量 `FASTGITHUB_PAC_FALLBACK=1` 在管理员环境强制验证该模式
-- **P2 升级包签名校验**：发布目录生成 `SHA256SUMS.txt` 与 `SHA256SUMS.txt.sig`（RSA-2048/SHA-256，`tools/sign-release.ps1` 签名，`tools/verify-release.ps1` 校验）；托盘菜单新增「校验升级包」，选中 zip 后自动校验同目录的校验文件签名与包 SHA-256
+- **P2 升级包签名校验（发布产物）**：发布目录生成 `SHA256SUMS.txt` 与 `SHA256SUMS.txt.sig`（RSA-2048/SHA-256，`tools/sign-release.ps1` 签名，`tools/verify-release.ps1` 校验）；原托盘「校验升级包」菜单已按要求删除
+- **基于 update-channel 的自动升级**：移除 `UpdateVerifier` 与托盘「校验升级包」；托盘和设置页「检查更新」不再打开浏览器，改为读取 `yuan71058/update-channel` 的 `latest.json`，严格匹配 `win-x64` 资产，经国内镜像回退与 Range 续传下载后校验大小和 SHA-256，再由内嵌 PowerShell 脚本备份、替换（保留 `appsettings*`）、失败回滚并重启；设置页新增「自动检查并安装更新」（默认开启，启动后 30 秒首次检查、之后每 12 小时），升级日志写入 `logs/update.log`
 
 修复：
 

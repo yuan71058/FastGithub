@@ -2,7 +2,7 @@
 
 发布日期：2026-12-22
 
-本版本为 **探测校验、无管理员降级与源码 zip 修复版**：实现 P0/P1/P2 三组能力——HTTP 响应层校验与假边缘拉黑、候选池按域名族隔离、GitHub 官方 IP 段同步、网段分散取样、请求阶段首字节/吞吐超时切换候选、IPv6 路由闸门与 raw/pages IPv6 候选、无管理员 PAC 降级模式、升级包签名校验；同时修复「下载源码为 zip 跳转 404」的问题。
+本版本为 **探测校验、无管理员降级与源码 zip 修复版**：实现 P0/P1/P2 三组能力——HTTP 响应层校验与假边缘拉黑、候选池按域名族隔离、GitHub 官方 IP 段同步、网段分散取样、请求阶段首字节/吞吐超时切换候选、IPv6 路由闸门与 raw/pages IPv6 候选、无管理员 PAC 降级模式、升级包签名校验；同时修复「下载源码为 zip 跳转 404」的问题。自本版起，界面移除旧的「校验升级包」菜单，托盘与设置页「检查更新」改为基于 `yuan71058/update-channel` 清单的自动升级，不跳转浏览器。
 
 ## 更新内容
 
@@ -28,8 +28,15 @@
 
 - **IPv6 路由闸门**：通过 UDP 路由探测判断本机是否有 IPv6 出网能力（5 分钟缓存）；只有 raw/用户内容与 Pages 族且在具备 IPv6 路由时才加入 `2606:50c0:8000~8003::154/153` IPv6 候选，主站与上传入口保持 IPv4。
 - **无管理员 PAC 降级模式**：Windows 未以管理员运行时不再加载 WinDivert 驱动，改为监听本地 HTTP 代理（默认 `127.0.0.1:38457`）并通过 `http://127.0.0.1:45678/proxy.pac` 提供 PAC；后台自动写入当前用户 `AutoConfigURL` 并暂存/恢复原代理设置；CA 证书在无法写入本机受信任根时退回当前用户受信任根。管理员环境可通过 `FASTGITHUB_PAC_FALLBACK=1` 强制验证该模式。
-- **升级包签名校验**：发布目录附带 `SHA256SUMS.txt` 与 `SHA256SUMS.txt.sig`（RSA-2048 + SHA-256）；托盘菜单新增「校验升级包」，选择 zip 后自动校验校验文件签名与包 SHA-256。
+- **升级包签名校验（发布产物）**：发布目录附带 `SHA256SUMS.txt` 与 `SHA256SUMS.txt.sig`（RSA-2048 + SHA-256），用于发布前复核；原托盘「校验升级包」菜单已删除，界面不再提供手动选择升级包校验。
   - 项目内提供 `tools/sign-release.ps1`（签名，使用本地私钥 `tools/release-signing.key.xml`，已加入 `.gitignore` 不提交）与 `tools/verify-release.ps1`（使用公钥复核）。
+
+### 自动升级（基于 update-channel）
+
+- **更新通道**：读取 `yuan71058/update-channel` 的 `latest.json`（默认 `raw.githubusercontent.com` 地址，兜底 Release 资产），GitHub 域名自动按 update-channel 配置尝试国内镜像后回退直连；清单读取总预算 35 秒。
+- **检查入口**：托盘右键改为「检查更新」，设置页按钮改为「检查更新」，点击后直接检查并在程序内提示升级，不再打开 Gitee/GitHub 页面；设置页新增「自动检查并安装更新」（默认开启：启动约 30 秒后首次检查，之后每 12 小时）。
+- **资产选择与下载**：严格匹配 `win-x64` 资产，要求 `size` 正整数、`sha256` 为 64 位十六进制；支持 `.part` 断点续传，下载后校验大小和 SHA-256，失败自动尝试下一个候选地址。
+- **替换与回滚**：校验通过后解压并启动独立 PowerShell 脚本，等待 FastGithub UI、后端与 dnscrypt-proxy 退出，备份旧文件后覆盖，跳过根目录 `appsettings*` 配置；失败时从备份回滚并重新启动旧版本；过程写入程序目录 `logs/update.log`。可通过环境变量 `FASTGITHUB_UPDATE_MANIFEST_URL` 覆盖清单地址用于测试。
 
 ### 源码 zip 下载 404 修复
 
@@ -45,16 +52,17 @@ GitHub 源码 zip 的真实下载链路为：`github.com/<owner>/<repo>/archive/
 - 直接覆盖运行目录下的 `fastgithub.exe`、`FastGithub.UI.exe` 与 `README.md`，重启 `FastGithub.UI.exe` 即可。
 - 版本号：2.6.3 → **2.7**；`ipaddresses.json` 带版本与快照格式修订标记，旧快照会自动失效并重新解析，避免旧 codeload 错误候选残留。
 - 管理员模式继续使用 DNS/TCP 透明拦截；非管理员模式自动切换为本地 HTTP 代理 + PAC，无需安装驱动。
-- 下载升级包后建议同时下载 `SHA256SUMS.txt` 与 `SHA256SUMS.txt.sig`，在托盘菜单「校验升级包」中校验后再覆盖。
+- 下载升级包后可用发布目录附带的 `SHA256SUMS.txt` 与 `SHA256SUMS.txt.sig` 手动复核；程序内「检查更新」会直接按 update-channel 清单校验 `size` 与 SHA-256 后完成升级，无需手动覆盖。
 
 ## 下载
 
 - Gitee 发行版（推荐国内使用）：<https://gitee.com/yuan71058/fast-github/releases>
 - GitHub Releases：<https://github.com/yuan71058/FastGithub/releases>
+- 自动更新通道（update-channel v2.7）：<https://github.com/yuan71058/update-channel/releases/tag/v2.7>
 
 | 平台 | 文件 | 大小 |
 |---|---|---|
-| Windows x64（含 UI） | `fastgithub_win-x64.zip` | 17.38 MB |
+| Windows x64（含 UI） | `fastgithub_win-x64.zip` | 17.40 MB |
 | Linux x64 | `fastgithub_linux-x64.zip` | 16.75 MB |
 | Linux arm64 | `fastgithub_linux-arm64.zip` | 16.03 MB |
 | macOS x64 | `fastgithub_osx-x64.zip` | 16.77 MB |

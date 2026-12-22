@@ -13,7 +13,6 @@ namespace FastGithub.UI
     /// </summary>
     public partial class SettingsPage : UserControl
     {
-        private const string RELEASES_URI = "https://gitee.com/yuan71058/fast-github/releases";
         private const string FASTGITHUB_EXE = "fastgithub.exe";
 
         private bool loading = true;
@@ -39,6 +38,7 @@ namespace FastGithub.UI
             this.autoStartCheckBox.IsChecked = settings.AutoStart;
             this.startMinimizedCheckBox.IsChecked = settings.StartMinimized;
             this.autoRefreshOnStartCheckBox.IsChecked = settings.AutoRefreshOnStart;
+            this.autoUpdateCheckBox.IsChecked = settings.AutoUpdate;
             this.showBalloonCheckBox.IsChecked = settings.ShowBalloon;
 
             var hours = settings.AutoRefreshHours;
@@ -94,6 +94,17 @@ namespace FastGithub.UI
             }
 
             Properties.Settings.Default.AutoRefreshOnStart = this.autoRefreshOnStartCheckBox.IsChecked ?? false;
+            Properties.Settings.Default.Save();
+        }
+
+        private void AutoUpdateCheckBox_Changed(object sender, RoutedEventArgs e)
+        {
+            if (this.loading == true)
+            {
+                return;
+            }
+
+            Properties.Settings.Default.AutoUpdate = this.autoUpdateCheckBox.IsChecked ?? false;
             Properties.Settings.Default.Save();
         }
 
@@ -267,15 +278,16 @@ namespace FastGithub.UI
             this.RefreshBackendState();
         }
 
-        private void CheckUpdateButton_Click(object sender, RoutedEventArgs e)
+        private async void CheckUpdateButton_Click(object sender, RoutedEventArgs e)
         {
+            this.checkUpdateButton.IsEnabled = false;
             try
             {
-                Process.Start(RELEASES_URI);
+                await UpdateService.RunManualAsync(Window.GetWindow(this));
             }
-            catch (Exception ex)
+            finally
             {
-                MessageBox.Show($"无法打开浏览器：{ex.Message}", "检测更新", MessageBoxButton.OK, MessageBoxImage.Warning);
+                this.checkUpdateButton.IsEnabled = true;
             }
         }
 

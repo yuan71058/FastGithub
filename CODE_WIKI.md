@@ -445,9 +445,9 @@ FastGithub.UI
 
 - 最小化和关闭按钮均隐藏到托盘
 - 左键点击托盘图标恢复窗口
-- 右键菜单：更新IP / 检测更新 / 校验升级包 / 设置 / 关闭应用
-- `UpdateVerifier`：内嵌 RSA-2048 公钥校验同目录 `SHA256SUMS.txt` 的 `.sig` 签名，再比对所选 zip 的 SHA-256；签名或哈希不一致时拒绝通过
-- 发布签名：`tools/sign-release.ps1` 用本地私钥 `tools/release-signing.key.xml`（已加入 `.gitignore`，不入库）生成 `SHA256SUMS.txt` 与 `.sig`；`tools/verify-release.ps1` 使用公钥文件做发布前复核
+- 右键菜单：更新IP / 检查更新 / 设置 / 关闭应用（「检查更新」不打开浏览器）
+- `UpdateService`：读取 `https://github.com/yuan71058/update-channel` 的 `latest.json`（raw + Release 回退、国内镜像候选、35 秒清单预算），比较当前 `InformationalVersion` 与清单版本；严格匹配 `win-x64` 资产，校验 `size` 与 SHA-256，支持 `.part` Range 续传；下载后解压，启动随程序集内嵌的 `UpdateApply.ps1` 等待 UI/后端/dnscrypt 退出、备份并覆盖文件（跳过根目录 `appsettings*`）、失败回滚并重启。自动检查默认开启，启动约 30 秒后首次执行，之后每 12 小时一次，受设置项 `AutoUpdate` 控制；日志写入 `logs/update.log`。可用 `FASTGITHUB_UPDATE_MANIFEST_URL` 覆盖清单地址
+- 原 `UpdateVerifier` 与托盘「校验升级包」菜单已移除；发布签名仍通过 `tools/sign-release.ps1` 用本地私钥 `tools/release-signing.key.xml`（已加入 `.gitignore`，不入库）生成 `SHA256SUMS.txt` 与 `.sig`，`tools/verify-release.ps1` 使用公钥文件做发布前复核
 
 ---
 
@@ -622,4 +622,4 @@ powershell -ExecutionPolicy Bypass -File tools/verify-release.ps1 -Directory pub
 - 证书私钥不应泄露给他人
 - DNS 查询通过 dnscrypt-proxy 加密
 - 代理过程完全在国内完成，不涉及额外流量加密
-- 发布升级包采用 RSA-2048/SHA-256 签名：`SHA256SUMS.txt` 与 `.sig` 随包发布，UI「校验升级包」先验签再比对 zip 的 SHA-256；签名私钥 `tools/release-signing.key.xml` 仅保存在本地且已加入 `.gitignore`
+- 发布升级包保留 RSA-2048/SHA-256 签名：`SHA256SUMS.txt` 与 `.sig` 随包发布，用于发布前用 `tools/verify-release.ps1` 复核；签名私钥 `tools/release-signing.key.xml` 仅保存在本地且已加入 `.gitignore`。客户端自动升级不再使用该签名，而是强制校验 update-channel 清单中的 `size` 与 SHA-256，并在替换前校验资产名非法字符、下载完成后再校验一次

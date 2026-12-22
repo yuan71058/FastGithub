@@ -68,6 +68,8 @@
                     <TextBlock Style="{StaticResource HintStyle}" Text="开启后只在托盘显示图标，左键单击图标可以重新打开主窗口。"/>
                     <CheckBox x:Name="autoRefreshOnStartCheckBox" Content="启动后自动更新一次 IP" Checked="AutoRefreshOnStartCheckBox_Changed" Unchecked="AutoRefreshOnStartCheckBox_Changed"/>
                     <TextBlock Style="{StaticResource HintStyle}" Text="程序启动约 15 秒后自动触发一次 IP 更新，适合经常关机、IP 池容易过期的环境。开机自启时建议开启。"/>
+                    <CheckBox x:Name="autoUpdateCheckBox" Content="自动检查并安装更新" Checked="AutoUpdateCheckBox_Changed" Unchecked="AutoUpdateCheckBox_Changed"/>
+                    <TextBlock Style="{StaticResource HintStyle}" Text="启动约 30 秒后检查 update-channel 更新清单，之后每 12 小时检查一次；发现新版本会下载、核对 SHA-256 并自动重启完成升级。"/>
                 </StackPanel>
             </Border>
 
@@ -127,7 +129,7 @@
                     </Grid>
                     <WrapPanel Margin="0,8,0,0">
                         <Button Style="{StaticResource ActionButtonStyle}" Content="刷新状态" Click="RefreshStateButton_Click"/>
-                        <Button Style="{StaticResource ActionButtonStyle}" Content="检测更新" Click="CheckUpdateButton_Click"/>
+                        <Button x:Name="checkUpdateButton" Style="{StaticResource ActionButtonStyle}" Content="检查更新" Click="CheckUpdateButton_Click"/>
                     </WrapPanel>
                 </StackPanel>
             </Border>
