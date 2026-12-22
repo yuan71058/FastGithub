@@ -133,18 +133,18 @@ namespace FastGithub.UI
     }
 
     /// <summary>
-    /// 基于 update-channel 清单的自动升级服务
+    /// 基于仓库根 latest.json 清单的自动升级服务
     /// 清单固定地址、国内镜像回退、断点续传、大小与 SHA-256 校验、退出后由独立脚本替换并重启
     /// </summary>
     static class UpdateService
     {
         private const string AppId = "fastgithub";
-        private const string UpdateChannelRaw = "https://raw.githubusercontent.com/yuan71058/update-channel/main/latest.json";
-        private const string UpdateChannelRelease = "https://github.com/yuan71058/update-channel/releases/latest/download/latest.json";
-        private const string UserAgent = "FastGithub.AutoUpdater/2.7";
+        private const string UpdateChannelRaw = "https://raw.githubusercontent.com/yuan71058/FastGithub/master/latest.json";
+        private const string UpdateChannelRelease = "https://github.com/yuan71058/FastGithub/releases/latest/download/latest.json";
+        private const string UserAgent = "FastGithub.AutoUpdater/2.7.1";
 
         /// <summary>
-        /// 与 update-channel 示例配置一致的国内镜像，只在 GitHub 域名上套用
+        /// 与更新通道配置一致的国内镜像，只在 GitHub 域名上套用
         /// </summary>
         private static readonly string[] mirrors = new[]
         {
@@ -281,7 +281,7 @@ namespace FastGithub.UI
         }
 
         /// <summary>
-        /// 手动检查更新：直接使用 update-channel 清单，不再跳转浏览器
+        /// 手动检查更新：直接使用仓库根 latest.json 清单，不再跳转浏览器
         /// </summary>
         public static async Task RunManualAsync(Window? owner)
         {
