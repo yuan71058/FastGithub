@@ -91,6 +91,13 @@ namespace FastGithub.DomainResolve
                 IPAddress.Parse("20.27.177.113"),
                 IPAddress.Parse("20.26.156.215"),
             },
+            // 发行版附件上传入口：与 github.com 不是同一组边缘IP，不能复用 github.com 的地址
+            ["uploads.github.com"] = new[]
+            {
+                IPAddress.Parse("20.205.243.161"),
+                IPAddress.Parse("140.82.112.14"),
+                IPAddress.Parse("140.82.113.14"),
+            },
             ["raw.githubusercontent.com"] = new[]
             {
                 IPAddress.Parse("185.199.110.133"),

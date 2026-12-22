@@ -164,7 +164,7 @@ Program.Main()
 | 类 | 职责 |
 |----|------|
 | `DnscryptProxy` | 管理 dnscrypt-proxy 子进程（加密 DNS 代理） |
-| `DnsClient` | DNS 查询客户端：优先本地 dnscrypt-proxy（1.5s 限时），无结果再并行查 FallbackDns（2.5s 限时）；只返回 IPv4；同一 DNS 连续 3 次失败熔断 5 分钟。种子候选除各域名固定 IP 外，按后缀（`.githubusercontent.com` / `.githubassets.com` / `.github.io`）附加 Fastly 边缘 IP（185.199.108~111.x）与通用 anycast（151.101.{1,65,129,193}.194） |
+| `DnsClient` | DNS 查询客户端：优先本地 dnscrypt-proxy（1.5s 限时），无结果再并行查 FallbackDns（2.5s 限时）；只返回 IPv4；同一 DNS 连续 3 次失败熔断 5 分钟。种子候选除各域名固定 IP 外，按后缀（`.githubusercontent.com` / `.githubassets.com` / `.github.io`）附加 Fastly 边缘 IP（185.199.108~111.x）与通用 anycast（151.101.{1,65,129,193}.194）；`uploads.github.com` 独立种子为 20.205.243.161 / 140.82.112.14 / 140.82.113.14 |
 | `DomainResolver` | 高层域名解析器，带缓存、测速与刷新互斥（同一时刻只跑一轮刷新/测速） |
 | `HostsService` | 在线 hosts 源（双源并行合并，单源超时 6s，原子替换映射）；仅对显式通配父域名（`github.io`）做向上覆盖（`github.io` 覆盖 `*.github.io`） |
 | `IPAddressService` | TCP + TLS 两段探测（共用 4s 超时）与延迟排序，只保留 IPv4 候选；请求失败 IP 拉黑 30s；全局探测并发上限 16（`SemaphoreSlim`），缓存命中与黑名单快速路径不占名额 |
