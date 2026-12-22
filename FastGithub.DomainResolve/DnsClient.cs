@@ -29,6 +29,7 @@ namespace FastGithub.DomainResolve
         private readonly DnscryptProxy dnscryptProxy;
         private readonly FastGithubConfig fastGithubConfig;
         private readonly HostsService hostsService;
+        private readonly GitHubMetaService metaService;
         private readonly ILogger<DnsClient> logger;
 
         private readonly ConcurrentDictionary<string, SemaphoreSlim> semaphoreSlims = new();
@@ -140,16 +141,20 @@ namespace FastGithub.DomainResolve
         /// </summary>
         /// <param name="dnscryptProxy"></param>
         /// <param name="fastGithubConfig"></param>
+        /// <param name="hostsService"></param>
+        /// <param name="metaService"></param>
         /// <param name="logger"></param>
         public DnsClient(
             DnscryptProxy dnscryptProxy,
             FastGithubConfig fastGithubConfig,
             HostsService hostsService,
+            GitHubMetaService metaService,
             ILogger<DnsClient> logger)
         {
             this.dnscryptProxy = dnscryptProxy;
             this.fastGithubConfig = fastGithubConfig;
             this.hostsService = hostsService;
+            this.metaService = metaService;
             this.logger = logger;
         }
 
@@ -256,12 +261,20 @@ namespace FastGithub.DomainResolve
         /// <returns></returns>
         private IEnumerable<IPAddress> GetSeedAddresses(string host, HashSet<IPAddress> exists)
         {
+            var family = HostFamilies.Get(host);
             var seeds = seedAddresses.TryGetValue(host, out var exact)
                 ? exact.Concat(GetWildcardSeedAddresses(host))
                 : GetWildcardSeedAddresses(host);
+            seeds = seeds.Concat(this.metaService.GetAddresses(host));
 
+            var allowIpv6 = HostFamilies.AllowsIpv6(family) && Ipv6Support.IsAvailable();
             foreach (var address in seeds)
             {
+                if (address.AddressFamily == AddressFamily.InterNetworkV6 && allowIpv6 == false)
+                {
+                    continue;
+                }
+
                 if (exists.Add(address) == true)
                 {
                     yield return address;
@@ -278,7 +291,7 @@ namespace FastGithub.DomainResolve
         {
             if (host.EndsWith(".githubusercontent.com", StringComparison.OrdinalIgnoreCase))
             {
-                return fastlyUserContentSeeds;
+                return fastlyUserContentSeeds.Concat(fastlyUserContentIpv6Seeds).ToArray();
             }
 
             if (host.EndsWith(".githubassets.com", StringComparison.OrdinalIgnoreCase))
@@ -286,9 +299,10 @@ namespace FastGithub.DomainResolve
                 return fastlyAssetsSeeds;
             }
 
-            if (host.EndsWith(".github.io", StringComparison.OrdinalIgnoreCase))
+            if (host.EndsWith(".github.io", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(host, "github.io", StringComparison.OrdinalIgnoreCase))
             {
-                return fastlyPagesSeeds;
+                return fastlyPagesSeeds.Concat(fastlyPagesIpv6Seeds).ToArray();
             }
 
             return Array.Empty<IPAddress>();
@@ -443,6 +457,28 @@ namespace FastGithub.DomainResolve
             IPAddress.Parse("185.199.109.153"),
             IPAddress.Parse("185.199.108.153"),
         });
+
+        /// <summary>
+        /// raw等用户内容CDN的IPv6入口，仅在主机有IPv6路由时进入候选池
+        /// </summary>
+        private static readonly IPAddress[] fastlyUserContentIpv6Seeds = new[]
+        {
+            IPAddress.Parse("2606:50c0:8000::154"),
+            IPAddress.Parse("2606:50c0:8001::154"),
+            IPAddress.Parse("2606:50c0:8002::154"),
+            IPAddress.Parse("2606:50c0:8003::154"),
+        };
+
+        /// <summary>
+        /// GitHub Pages的IPv6入口，仅在主机有IPv6路由时进入候选池
+        /// </summary>
+        private static readonly IPAddress[] fastlyPagesIpv6Seeds = new[]
+        {
+            IPAddress.Parse("2606:50c0:8000::153"),
+            IPAddress.Parse("2606:50c0:8001::153"),
+            IPAddress.Parse("2606:50c0:8002::153"),
+            IPAddress.Parse("2606:50c0:8003::153"),
+        };
 
         private static IPAddress[] ConcatSeeds(IPAddress[] dedicated)
         {

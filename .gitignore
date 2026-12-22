@@ -366,3 +366,6 @@ FodyWeavers.xsd
 .codebuddy/
 # 本地工作目录（不在版本库中跟踪）
 .workbuddy/
+
+# 发布签名私钥（仅本地保存，不提交）
+tools/release-signing.key.xml

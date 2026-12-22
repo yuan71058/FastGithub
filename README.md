@@ -1,6 +1,6 @@
 # FastGithub
 
-![Version](https://img.shields.io/badge/version-2.6.3-blue)
+![Version](https://img.shields.io/badge/version-2.6.4-blue)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-informational)
 ![Framework](https://img.shields.io/badge/.NET-7.0-512BD4)
 ![UI](https://img.shields.io/badge/UI-WPF%20(net45)-9E9E9E)
@@ -482,6 +482,20 @@ cd ./publish && ./pack.sh      # 生成 fastgithub_osx-*.zip
 | `publish.cmd` | Windows | 额外产出 linux-x64 / linux-arm64 / osx-x64 / osx-arm64 共 5 个平台目录 |
 | `pack.sh` | Linux / macOS | 对 `publish/` 下各平台目录加执行权限并打成 zip |
 
+### 发布签名与校验
+
+v2.6.4 起每个发行版附带 `SHA256SUMS.txt` 与 `SHA256SUMS.txt.sig`（RSA-2048 + SHA-256）：
+
+```powershell
+# 打包完成后生成校验文件并签名（私钥 tools/release-signing.key.xml 仅保存在本地，已加入 .gitignore）
+.\tools\sign-release.ps1 -Directory .\publish
+
+# 使用公钥复核全部 zip
+.\tools\verify-release.ps1 -Directory .\publish
+```
+
+托盘菜单「校验升级包」会校验所选 zip 同目录下这两个文件：先验证 `SHA256SUMS.txt` 的签名，再比对 zip 的 SHA-256，两者都通过才提示校验通过。
+
 ### IP 探测运维脚本
 
 `tools/Update-FastGithubIp.ps1` 用于在 GitHub 入口 IP 失效时手动恢复。它对内置候选 IP 逐个做**三段探测**（TCP 连接 → TLS 握手 → HTTP 状态码），挑出延迟最低的可用 IP 写入 `appsettings/appsettings.github.json` 的 `IPAddress` 字段。
@@ -537,6 +551,21 @@ powershell -ExecutionPolicy Bypass -File .\tools\Update-FastGithubIp.ps1 -Root E
 ---
 
 ## 更新日志
+
+### v2.6.4 (2026-12-22)
+
+**探测校验与无管理员降级版**：按域族隔离候选池和 HTTP 响应层校验，接入 GitHub 官方 IP 段，并对请求阶段增加首字节/吞吐看门狗、IPv6 路由闸门、PAC 降级模式和升级包签名校验。
+
+新增与改进：
+
+- **P0 HTTP 响应层校验与假边缘拉黑**：探测在 TCP+TLS 握手后按域名族继续校验 HTTP 响应——GitHub 网页族（`github.com`、`www.github.com`、`gist.github.com`、`codeload.github.com`、`githubstatus.com`）只接受 `GET /` 的 2xx/3xx/429；`api.github.com` 用 `GET /meta`，2xx/429 才通过，避免错误边缘把 `/meta` 301 跳转到 `github.com/meta`；`uploads.github.com` 用 `POST /` 校验，返回 301 或 5xx 判定为假边缘；`raw.githubusercontent.com` 等用户内容与 Pages 族只做 TLS 校验。状态码证明走错站点的 IP 拉黑 15 分钟，探测缓存按「域名+IP」隔离，避免同一 IP 在不同域名族间互相污染
+- **P0 候选池按域名族隔离**：主站、`*.githubusercontent.com`、`*.githubassets.com`、`*.github.io`、`uploads.github.com` 各自使用独立内置种子；`uploads.github.com` 不再混用主站或 meta 候选；新增 `HostFamilies` 统一分类
+- **P1 官方 IP 段同步**：后台从 `https://api.github.com/meta` 同步官方网段（6 小时一次，失败保留旧数据），解析出可直接探测的 IPv4 候选并只注入主站/API 与 Pages 族；缓存写入 `githubmeta.txt`
+- **P1 网段分散取样**：单域名候选超过 16 个时按 /24（IPv6 按 /48）网段轮流取样，避免探测集中在同一网段
+- **P1 请求阶段首字节/吞吐超时**：新增 `RequestWatchdogStream`，首字节超过 10 秒、读取空闲超过 12 秒或 10 秒窗口内不足 4KB 即中断当前连接并上报该候选失败；GET/HEAD/OPTIONS 安全方法由反向代理自动切换下一个候选重试
+- **P2 IPv6 路由闸门与 raw/pages IPv6 候选**：通过 UDP 路由探测判断本机是否有 IPv6 出网能力；只有 raw/用户内容与 Pages 族且在具备 IPv6 路由时才加入 `2606:50c0:8000~8003::154/153` IPv6 候选，主站与上传入口保持 IPv4
+- **P2 无管理员 PAC 降级模式**：Windows 未以管理员运行时不再加载 WinDivert 驱动，改为监听本地 HTTP 代理（默认 `127.0.0.1:38457`）并通过 `/proxy.pac` 提供 PAC；后台自动设置当前用户的 `AutoConfigURL`（退出时恢复原代理设置），CA 证书在无权限写入本机存储时退回到当前用户受信任根。可用环境变量 `FASTGITHUB_PAC_FALLBACK=1` 在管理员环境强制验证该模式
+- **P2 升级包签名校验**：发布目录生成 `SHA256SUMS.txt` 与 `SHA256SUMS.txt.sig`（RSA-2048/SHA-256，`tools/sign-release.ps1` 签名，`tools/verify-release.ps1` 校验）；托盘菜单新增「校验升级包」，选中 zip 后自动校验同目录的校验文件签名与包 SHA-256
 
 ### v2.6.3 (2026-12-22)
 

@@ -31,6 +31,9 @@ namespace FastGithub.UI
             var upgrade = new System.Windows.Forms.MenuItem("检测更新(&U)");
             upgrade.Click += (s, e) => Process.Start(RELEASES_URI);
 
+            var verifyUpdate = new System.Windows.Forms.MenuItem("校验升级包(&V)");
+            verifyUpdate.Click += (s, e) => this.VerifyUpdatePackage();
+
             var refreshIp = new System.Windows.Forms.MenuItem("更新IP(&R)");
             refreshIp.Click += async (s, e) => await IpRefreshService.RunAsync();
 
@@ -52,7 +55,7 @@ namespace FastGithub.UI
             {
                 Visible = true,
                 Text = FASTGITHUB_UI,
-                ContextMenu = new System.Windows.Forms.ContextMenu(new[] { refreshIp, upgrade, settings, exit }),
+                ContextMenu = new System.Windows.Forms.ContextMenu(new[] { refreshIp, upgrade, verifyUpdate, settings, exit }),
                 Icon = System.Drawing.Icon.ExtractAssociatedIcon(System.Windows.Forms.Application.ExecutablePath)
             };
 
@@ -196,6 +199,30 @@ namespace FastGithub.UI
                 }
                 return IntPtr.Zero;
             }
+        }
+
+        /// <summary>
+        /// 选择升级包并校验签名与SHA-256
+        /// </summary>
+        private void VerifyUpdatePackage()
+        {
+            using var dialog = new System.Windows.Forms.OpenFileDialog
+            {
+                Title = "选择要校验的升级包",
+                Filter = "升级包 (*.zip)|*.zip",
+                CheckFileExists = true
+            };
+            if (dialog.ShowDialog() != System.Windows.Forms.DialogResult.OK)
+            {
+                return;
+            }
+
+            var valid = UpdateVerifier.VerifyPackage(dialog.FileName, out var message);
+            System.Windows.MessageBox.Show(
+                message,
+                "升级包校验",
+                MessageBoxButton.OK,
+                valid ? MessageBoxImage.Information : MessageBoxImage.Warning);
         }
 
         /// <summary>

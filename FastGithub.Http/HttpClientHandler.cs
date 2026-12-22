@@ -257,7 +257,7 @@ namespace FastGithub.Http
                     throw exception;
                 }
 
-                this.domainResolver.ReportFailure(ipEndPoint.Address);
+                this.domainResolver.ReportFailure(context.DnsEndPoint, ipEndPoint.Address);
                 innerExceptions.Add(exception);
                 fill = true;
             }
@@ -289,9 +289,19 @@ namespace FastGithub.Http
             foreach (var task in pending.Keys)
             {
                 _ = task.ContinueWith(
-                    static t => _ = t.Exception,
+                    static t =>
+                    {
+                        if (t.IsCompletedSuccessfully == true)
+                        {
+                            t.Result.Dispose();
+                        }
+                        else
+                        {
+                            _ = t.Exception;
+                        }
+                    },
                     CancellationToken.None,
-                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskContinuationOptions.ExecuteSynchronously,
                     TaskScheduler.Default);
             }
             pending.Clear();
@@ -348,7 +358,7 @@ namespace FastGithub.Http
                 var requestContext = context.InitialRequestMessage.GetRequestContext();
                 if (requestContext.IsHttps == false)
                 {
-                    return stream;
+                    return new RequestWatchdogStream(stream, context.DnsEndPoint, ipEndPoint.Address, this.domainResolver);
                 }
 
                 var tlsSniValue = requestContext.TlsSniValue.WithIPAddress(ipEndPoint.Address);
@@ -359,7 +369,7 @@ namespace FastGithub.Http
                     RemoteCertificateValidationCallback = ValidateServerCertificate
                 }, cancellationToken);
 
-                return sslStream;
+                return new RequestWatchdogStream(sslStream, context.DnsEndPoint, ipEndPoint.Address, this.domainResolver);
             }
             catch
             {

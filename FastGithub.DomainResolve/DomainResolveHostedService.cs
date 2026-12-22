@@ -14,6 +14,7 @@ namespace FastGithub.DomainResolve
         private readonly DnscryptProxy dnscryptProxy;
         private readonly IDomainResolver domainResolver;
         private readonly HostsService hostsService;
+        private readonly GitHubMetaService metaService;
         private readonly ILogger<DomainResolveHostedService> logger;
         private readonly TimeSpan dnscryptProxyInitDelay = TimeSpan.FromSeconds(5d);
 
@@ -24,6 +25,7 @@ namespace FastGithub.DomainResolve
         /// </summary>
         private readonly TimeSpan testPeriodTimeSpan = TimeSpan.FromSeconds(60d);
         private readonly TimeSpan hostsRefreshPeriodTimeSpan = TimeSpan.FromHours(1d);
+        private readonly TimeSpan metaRefreshPeriodTimeSpan = TimeSpan.FromHours(6d);
 
         /// <summary>
         /// 域名解析后台服务
@@ -31,15 +33,19 @@ namespace FastGithub.DomainResolve
         /// <param name="dnscryptProxy"></param>
         /// <param name="domainResolver"></param>
         /// <param name="hostsService"></param>
+        /// <param name="metaService"></param>
+        /// <param name="logger"></param>
         public DomainResolveHostedService(
             DnscryptProxy dnscryptProxy,
             IDomainResolver domainResolver,
             HostsService hostsService,
+            GitHubMetaService metaService,
             ILogger<DomainResolveHostedService> logger)
         {
             this.dnscryptProxy = dnscryptProxy;
             this.domainResolver = domainResolver;
             this.hostsService = hostsService;
+            this.metaService = metaService;
             this.logger = logger;
         }
 
@@ -56,6 +62,10 @@ namespace FastGithub.DomainResolve
                 await Task.Delay(dnscryptProxyInitDelay, stoppingToken);
 
                 var lastHostsRefresh = default(DateTime);
+                var lastMetaRefresh = default(DateTime);
+
+                // 官方IP段同步放在后台，不阻塞首轮测速
+                _ = this.metaService.RefreshAsync(stoppingToken);
                 while (stoppingToken.IsCancellationRequested == false)
                 {
                     await this.domainResolver.TestSpeedAsync(stoppingToken);
@@ -65,6 +75,13 @@ namespace FastGithub.DomainResolve
                     {
                         lastHostsRefresh = DateTime.Now;
                         await this.hostsService.RefreshAsync(stoppingToken);
+                    }
+
+                    // 周期性同步 api.github.com/meta 官方IP段
+                    if (DateTime.Now - lastMetaRefresh >= this.metaRefreshPeriodTimeSpan)
+                    {
+                        lastMetaRefresh = DateTime.Now;
+                        _ = this.metaService.RefreshAsync(stoppingToken);
                     }
 
                     await Task.Delay(this.testPeriodTimeSpan, stoppingToken);

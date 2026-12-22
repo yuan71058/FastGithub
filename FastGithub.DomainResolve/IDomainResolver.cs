@@ -46,6 +46,13 @@ namespace FastGithub.DomainResolve
         void ReportFailure(IPAddress address);
 
         /// <summary>
+        /// 上报某个域名请求阶段连接/读超时的IP，只影响该域名的候选池
+        /// </summary>
+        /// <param name="endPoint">域名节点</param>
+        /// <param name="address">失败的IP</param>
+        void ReportFailure(DnsEndPoint endPoint, IPAddress address);
+
+        /// <summary>
         /// 上报请求阶段连接成功的IP，使其在后续同名域名的请求中优先被选中
         /// </summary>
         /// <param name="endPoint">域名节点</param>

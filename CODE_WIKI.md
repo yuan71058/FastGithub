@@ -1,6 +1,6 @@
 # FastGithub Code Wiki
 
-> 项目版本：2.6.3 | 目标框架：.NET 7.0 | 许可证：MIT
+> 项目版本：2.6.4 | 目标框架：.NET 7.0 | 许可证：MIT
 
 ---
 
@@ -164,12 +164,14 @@ Program.Main()
 | 类 | 职责 |
 |----|------|
 | `DnscryptProxy` | 管理 dnscrypt-proxy 子进程（加密 DNS 代理） |
-| `DnsClient` | DNS 查询客户端：优先本地 dnscrypt-proxy（1.5s 限时），无结果再并行查 FallbackDns（2.5s 限时）；只返回 IPv4；同一 DNS 连续 3 次失败熔断 5 分钟。种子候选除各域名固定 IP 外，按后缀（`.githubusercontent.com` / `.githubassets.com` / `.github.io`）附加 Fastly 边缘 IP（185.199.108~111.x）与通用 anycast（151.101.{1,65,129,193}.194）；`uploads.github.com` 独立种子为 20.205.243.161 / 140.82.112.14 / 140.82.113.14 |
-| `DomainResolver` | 高层域名解析器，带缓存、测速与刷新互斥（同一时刻只跑一轮刷新/测速） |
+| `DnsClient` | DNS 查询客户端：优先本地 dnscrypt-proxy（1.5s 限时），无结果再并行查 FallbackDns（2.5s 限时）；DNS 结果只取 IPv4；同一 DNS 连续 3 次失败熔断 5 分钟。种子候选按 `HostFamilies` 分池：主站/API用固定种子与 `GitHubMetaService` 官方段；`*.githubusercontent.com` / `*.githubassets.com` / `*.github.io` 附加各自 Fastly 边缘 IP（185.199.108~111.x）；raw/用户内容与 Pages 族在 IPv6 路由可用时追加 `2606:50c0:8000~8003::154/153`；`uploads.github.com` 独立种子为 20.205.243.161 / 140.82.112.14 / 140.82.113.14 |
+| `HostFamilies` / `Ipv6Support` | 域名族分类（Web/UserContent/Assets/Pages/Uploads/Other）与 IPv6 路由闸门（UDP 路由探测，5分钟缓存） |
+| `GitHubMetaService` | 每 6 小时直连 `https://api.github.com/meta` 同步官方网段，解析 /32 与 /24~/30 的可用 IPv4 候选，缓存到 `githubmeta.txt`，仅注入主站/API/Pages 族 |
+| `DomainResolver` | 高层域名解析器，带缓存、测速与刷新互斥（同一时刻只跑一轮刷新/测速）；候选合并按域名族过滤 IPv6/假边缘/失败 IP；`ReportFailure(endPoint, address)` 只影响该域名候选池 |
 | `HostsService` | 在线 hosts 源（双源并行合并，单源超时 6s，原子替换映射）；仅对显式通配父域名（`github.io`）做向上覆盖（`github.io` 覆盖 `*.github.io`） |
-| `IPAddressService` | TCP + TLS 两段探测（共用 4s 超时）与延迟排序，只保留 IPv4 候选；请求失败 IP 拉黑 30s；全局探测并发上限 16（`SemaphoreSlim`），缓存命中与黑名单快速路径不占名额 |
-| `PersistenceService` | 将已解析端点持久化到 `dnsendpoints.json`，已验证 IP 持久化到 `ipaddresses.json` |
-| `DomainResolveHostedService` | 后台服务：每 60 秒执行一次 IP 测速，每 1 小时刷新一次在线 hosts 源 |
+| `IPAddressService` | 探测：TCP + TLS（共用 4s 超时）后按域名族做 HTTP 响应层校验（Web：`GET /` 2xx/3xx/429 通过；`api.github.com`：`GET /meta` 2xx/429 通过；Uploads：`POST /` 非301/非5xx 通过；raw/pages 只验TLS）；假边缘拉黑 15 分钟；探测缓存按「域名+IP」隔离；候选超 16 个按 /24（IPv6 /48）网段分散取样；请求失败 IP 按域名拉黑 30s；全局探测并发上限 16（`SemaphoreSlim`） |
+| `PersistenceService` | 将已解析端点持久化到 `dnsendpoints.json`，已验证 IP 持久化到 `ipaddresses.json`（带 `ipaddresses.version` 版本隔离） |
+| `DomainResolveHostedService` | 后台服务：每 60 秒执行一次 IP 测速，每 1 小时刷新一次在线 hosts 源，每 6 小时同步一次 GitHub 官方 IP 段 |
 | `TomlUtil` | 读写 dnscrypt-proxy 的 TOML 配置文件 |
 
 #### DNS 查询优先级
@@ -177,7 +179,7 @@ Program.Main()
 ```
 1. 本地 dnscrypt-proxy（加密 DNS，限时 1.5s；有结果即止，不等公共 DNS）
 2. 无结果时并行查询所有可用的 FallbackDns（单次限时 2.5s，可用性探测同样并行）
-3. 仅保留 IPv4 地址（IPv6 在 DNS 解析、历史快照加载、候选合并三处统一剔除）
+3. 仅保留 IPv4 地址；IPv6 只允许 raw/用户内容与 Pages 族在 `Ipv6Support.IsAvailable()` 为真时作为种子候选进入，主站/上传入口与无 IPv6 路由主机统一剔除
 ```
 
 #### 在线 hosts 源
@@ -235,7 +237,8 @@ DomainResolveHostedService（每 60 秒）
 |----|------|
 | `HttpClient` | 面向调用方的 HTTP 客户端，防循环转发，标记 User-Agent |
 | `HttpClientFactory` | 按域名+配置创建和缓存 Handler，自动过期管理 |
-| `HttpClientHandler` | 核心：DNS 解析 → 原始 TCP 连接 → TLS 握手 (可欺骗 SNI) → 证书验证 |
+| `HttpClientHandler` | 核心：DNS 解析 → 原始 TCP 连接 → TLS 握手 (可欺骗 SNI) → 证书验证；连接成功后用 `RequestWatchdogStream` 包装数据流并上报失败候选 |
+| `RequestWatchdogStream` | 请求阶段看门狗：首字节 10s、读取空闲 12s、10s 窗口吞吐低于 4KB 即中断连接并调用 `IDomainResolver.ReportFailure(endPoint, address)`，让上层重试切换下一候选 |
 | `LifetimeHttpHandler` | 带定时器的自销毁 DelegatingHandler |
 | `LifetimeHttpHandlerCleaner` | 通过 WeakReference 跟踪，仅在无引用时 Dispose 底层 Handler |
 | `LifeTimeKey` | 缓存键 (domain + DomainConfig) |
@@ -257,7 +260,10 @@ HttpClient.SendAsync()
         → 创建 Socket → NetworkStream
         → 如果 HTTPS: SslStream.AuthenticateAsClient(targetHost=伪造SNI)
         → 自定义证书验证 (支持通配符匹配 + 名称不匹配忽略)
+        → RequestWatchdogStream 包装 (首字节10s / 空闲12s / 窗口吞吐4KB，超时上报该域名候选失败)
 ```
+
+请求阶段超时或连接失败后，`HttpReverseProxyMiddleware` 对 GET/HEAD/OPTIONS 安全方法自动重试最多 2 次（共 3 次尝试），重试时 `DomainResolver.ResolveAsync` 已排除失败候选，从而切换到下一个候选 IP。
 
 #### Handler 生命周期管理
 
@@ -303,9 +309,10 @@ HttpClientFactory
 
 | 类 | 职责 |
 |----|------|
-| `HttpProxyPacMiddleware` | 为浏览器提供 PAC 自动代理配置脚本 |
+| `HttpProxyPacMiddleware` | 为浏览器提供 PAC 自动代理配置脚本（脚本生成抽到 `ProxyPac`，主程序 `/proxy.pac` 也复用） |
+| `ProxyPac` | 按配置的域名模式生成 `FindProxyForURL`，仅 GitHub 相关域名走 `PROXY 127.0.0.1:<HttpProxyPort>`，其余 DIRECT |
 | `RequestLoggingMiddleware` | 记录请求方法、URL、状态码、耗时 |
-| `HttpReverseProxyMiddleware` | 核心：使用 YARP `IHttpForwarder` 转发请求到上游 |
+| `HttpReverseProxyMiddleware` | 核心：使用 YARP `IHttpForwarder` 转发请求到上游；安全方法失败时自动重试切换候选 |
 
 #### 证书系统
 
@@ -314,7 +321,7 @@ HttpClientFactory
 | `CertService` | CA 证书生命周期 + 服务器证书生成和缓存 |
 | `CertGenerator` | X509 证书创建（RSA 2048, SHA256） |
 | `ICaCertInstaller` | 平台相关 CA 证书安装接口 |
-| `CaCertInstallerOfWindows` | Windows 证书存储安装 |
+| `CaCertInstallerOfWindows` | Windows 证书存储安装；无权限写入本机受信任根时退回到当前用户受信任根 |
 | `CaCertInstallerOfLinuxDebian` | Debian/Ubuntu 证书安装 |
 | `CaCertInstallerOfLinuxRedHat` | RHEL/CentOS 证书安装 |
 | `CaCertInstallerOfMacOS` | macOS (需手动安装) |
@@ -326,6 +333,11 @@ HttpClientFactory
 **类型：** Class Library (仅 Windows)
 
 基于 **WinDivert** 内核级数据包驱动，拦截和修改网络数据包。
+
+**Windows 运行模式：**
+
+- 管理员模式（默认）：注册 `AddPacketIntercept()`，使用 DNS/TCP 数据包拦截透明加速。
+- 无管理员 PAC 降级模式（`WindowsRuntimeMode.PacFallback`，非管理员自动启用；管理员下可用环境变量 `FASTGITHUB_PAC_FALLBACK=1` 验证）：跳过 `AddPacketIntercept()`，Kestrel 监听本地 HTTP 正向代理（`FastGithub:HttpProxyPort`，默认 38457），主程序提供 `/proxy.pac`（内部端口 45678）；`PacFallbackHostedService` 写入当前用户 `AutoConfigURL=http://127.0.0.1:45678/proxy.pac` 并把 `ProxyEnable` 置 0，退出时按 `pac-fallback.state` 恢复原值并通知 WinINet 刷新。
 
 #### DNS 拦截
 
@@ -426,7 +438,9 @@ FastGithub.UI
 
 - 最小化和关闭按钮均隐藏到托盘
 - 左键点击托盘图标恢复窗口
-- 右键菜单：检查更新 / 关闭应用
+- 右键菜单：更新IP / 检测更新 / 校验升级包 / 设置 / 关闭应用
+- `UpdateVerifier`：内嵌 RSA-2048 公钥校验同目录 `SHA256SUMS.txt` 的 `.sig` 签名，再比对所选 zip 的 SHA-256；签名或哈希不一致时拒绝通过
+- 发布签名：`tools/sign-release.ps1` 用本地私钥 `tools/release-signing.key.xml`（已加入 `.gitignore`，不入库）生成 `SHA256SUMS.txt` 与 `.sig`；`tools/verify-release.ps1` 使用公钥文件做发布前复核
 
 ---
 

@@ -1,6 +1,7 @@
 using FastGithub.Configuration;
 using FastGithub.DomainResolve;
 using FastGithub.FlowAnalyze;
+using FastGithub.HttpServer;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -8,6 +9,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Serilog;
 using Serilog.Sinks.Network;
 using System;
@@ -63,10 +65,21 @@ namespace FastGithub
                 kestrel.NoLimit();
                 if (OperatingSystem.IsWindows())
                 {
-                    kestrel.ListenHttpsReverseProxy();
-                    kestrel.ListenHttpReverseProxy();
-                    kestrel.ListenSshReverseProxy();
-                    kestrel.ListenGitReverseProxy();
+                    if (WindowsRuntimeMode.PacFallback == true)
+                    {
+                        // 无管理员：不依赖WinDivert，监听本地HTTP正向代理，由PAC把GitHub域名导入
+                        kestrel.ListenHttpProxy();
+                        kestrel.ListenHttpReverseProxy();
+                        kestrel.ListenSshReverseProxy();
+                        kestrel.ListenGitReverseProxy();
+                    }
+                    else
+                    {
+                        kestrel.ListenHttpsReverseProxy();
+                        kestrel.ListenHttpReverseProxy();
+                        kestrel.ListenSshReverseProxy();
+                        kestrel.ListenGitReverseProxy();
+                    }
                 }
                 else
                 {
@@ -117,7 +130,14 @@ namespace FastGithub
 
             if (OperatingSystem.IsWindows())
             {
-                services.AddPacketIntercept();
+                if (WindowsRuntimeMode.PacFallback == false)
+                {
+                    services.AddPacketIntercept();
+                }
+                else
+                {
+                    services.AddHostedService<PacFallbackHostedService>();
+                }
             }
         }
 
@@ -143,6 +163,18 @@ namespace FastGithub
 
             // UI探测后端内部通信端口
             app.MapGet("/ping", context => context.Response.WriteAsync(FASTGITHUB));
+
+            // 无管理员PAC降级模式使用的代理自动配置脚本
+            app.MapGet("/proxy.pac", async context =>
+            {
+                var fastGithubConfig = context.RequestServices.GetRequiredService<FastGithubConfig>();
+                var options = context.RequestServices.GetRequiredService<IOptions<FastGithubOptions>>().Value;
+                var proxyHost = new HostString("127.0.0.1", options.HttpProxyPort);
+                var pac = ProxyPac.Create(fastGithubConfig, proxyHost);
+                context.Response.ContentType = "application/x-ns-proxy-autoconfig; charset=utf-8";
+                context.Response.Headers.CacheControl = "no-cache, no-store";
+                await context.Response.WriteAsync(pac);
+            });
 
             // 触发IP刷新：清空所有缓存，优先使用在线hosts源并重新测速
             app.MapGet("/refresh-ip", async context =>

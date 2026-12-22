@@ -78,11 +78,15 @@ namespace FastGithub.DomainResolve
             // IP是否仍然可用由后续测速复核，不可用的会被剔除。
             foreach (var (endPoint, addresses) in persistence.ReadAddressEntries())
             {
-                // 历史快照可能残留IPv6地址，本机网络不可达，加载时直接剔除
-                var ipv4Addresses = addresses.Where(item => item.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork).ToArray();
-                if (ipv4Addresses.Length > 0)
+                // IPv6候选只对raw/pages族且主机具备IPv6路由时保留
+                var allowIpv6 = HostFamilies.AllowsIpv6(endPoint.Host) && Ipv6Support.IsAvailable();
+                var allowedAddresses = addresses
+                    .Where(item => item.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ||
+                        (allowIpv6 && item.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6))
+                    .ToArray();
+                if (allowedAddresses.Length > 0)
                 {
-                    this.dnsEndPointAddress[endPoint] = ipv4Addresses;
+                    this.dnsEndPointAddress[endPoint] = allowedAddresses;
                 }
             }
         }
@@ -97,21 +101,34 @@ namespace FastGithub.DomainResolve
         {
             if (this.dnsEndPointAddress.TryGetValue(endPoint, out var addresses) && addresses.Length > 0)
             {
+                var anyUsable = false;
                 foreach (var address in addresses)
                 {
-                    yield return address;
-                }
-            }
-            else
-            {
-                if (this.dnsEndPointAddress.TryAdd(endPoint, Array.Empty<IPAddress>()))
-                {
-                    await this.persistence.WriteDnsEndPointsAsync(this.dnsEndPointAddress.Keys, cancellationToken);
+                    if (this.addressService.IsBadEdge(endPoint.Host, address) == false &&
+                        this.addressService.IsFailed(endPoint.Host, address) == false)
+                    {
+                        anyUsable = true;
+                        yield return address;
+                    }
                 }
 
-                await foreach (var adddress in this.dnsClient.ResolveAsync(endPoint, fastSort: true, cancellationToken))
+                if (anyUsable == true)
                 {
-                    yield return adddress;
+                    yield break;
+                }
+            }
+            else if (this.dnsEndPointAddress.TryAdd(endPoint, Array.Empty<IPAddress>()) == true)
+            {
+                await this.persistence.WriteDnsEndPointsAsync(this.dnsEndPointAddress.Keys, cancellationToken);
+            }
+
+            // 缓存为空或全部被拉黑时，回退到 DnsClient 重新获取候选（同样过滤假边缘与失败IP）
+            await foreach (var address in this.dnsClient.ResolveAsync(endPoint, fastSort: true, cancellationToken))
+            {
+                if (this.addressService.IsBadEdge(endPoint.Host, address) == false &&
+                    this.addressService.IsFailed(endPoint.Host, address) == false)
+                {
+                    yield return address;
                 }
             }
         }
@@ -171,7 +188,7 @@ namespace FastGithub.DomainResolve
                     // 用空列表覆盖会让该域名彻底没有可用地址，刷新后反而更糟
                     if (newAddresses.Length > 0)
                     {
-                        this.dnsEndPointAddress[dnsEndPoint] = MergeAddresses(newAddresses, oldAddresses);
+                        this.dnsEndPointAddress[dnsEndPoint] = MergeAddresses(dnsEndPoint.Host, newAddresses, oldAddresses);
                     }
                     else
                     {
@@ -334,16 +351,18 @@ namespace FastGithub.DomainResolve
         /// 刷新时若探测网络抖动导致只选出1个IP，直接用新结果覆盖会让候选池塌缩，
         /// 一旦这个IP随后不可用，该域名就没有任何备选，表现为"更新IP后反而打不开"。
         /// </summary>
+        /// <param name="host">域名</param>
         /// <param name="newAddresses">本次探测出的可用IP</param>
         /// <param name="oldAddresses">刷新前的候选IP</param>
         /// <returns></returns>
-        private static IPAddress[] MergeAddresses(IPAddress[] newAddresses, IReadOnlyCollection<IPAddress> oldAddresses)
+        private IPAddress[] MergeAddresses(string host, IPAddress[] newAddresses, IReadOnlyCollection<IPAddress> oldAddresses)
         {
             if (oldAddresses.Count == 0)
             {
                 return newAddresses;
             }
 
+            var allowIpv6 = HostFamilies.AllowsIpv6(host) && Ipv6Support.IsAvailable();
             var merged = new List<IPAddress>(newAddresses.Length + oldAddresses.Count);
             var exists = new HashSet<IPAddress>();
 
@@ -357,7 +376,11 @@ namespace FastGithub.DomainResolve
 
             foreach (var address in oldAddresses)
             {
-                if (address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+                var allowed = address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ||
+                    (allowIpv6 && address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6);
+                if (allowed == false ||
+                    this.addressService.IsBadEdge(host, address) == true ||
+                    this.addressService.IsFailed(host, address) == true)
                 {
                     continue;
                 }
@@ -401,6 +424,23 @@ namespace FastGithub.DomainResolve
                         .Where(item => item.Equals(address) == false)
                         .ToArray();
                 }
+            }
+        }
+
+        /// <summary>
+        /// 上报某个域名请求阶段连接失败的IP，只从该域名的候选列表移除，避免污染其它域名族
+        /// </summary>
+        /// <param name="endPoint">域名节点</param>
+        /// <param name="address">失败的IP</param>
+        public void ReportFailure(DnsEndPoint endPoint, IPAddress address)
+        {
+            this.addressService.ReportFailure(endPoint.Host, address);
+
+            if (this.dnsEndPointAddress.TryGetValue(endPoint, out var addresses) == true && addresses.Contains(address))
+            {
+                this.dnsEndPointAddress[endPoint] = addresses
+                    .Where(item => item.Equals(address) == false)
+                    .ToArray();
             }
         }
 

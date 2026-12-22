@@ -1,8 +1,6 @@
 ﻿using FastGithub.Configuration;
 using FastGithub.HttpServer.TcpMiddlewares;
 using Microsoft.AspNetCore.Http;
-using System.IO;
-using System.Text;
 using System.Threading.Tasks;
 
 namespace FastGithub.HttpServer.HttpMiddlewares
@@ -35,7 +33,7 @@ namespace FastGithub.HttpServer.HttpMiddlewares
             var proxyFeature = context.Features.Get<IHttpProxyFeature>();
             if (proxyFeature != null && proxyFeature.ProxyProtocol == ProxyProtocol.None)
             {
-                var proxyPac = this.CreateProxyPac(context.Request.Host);
+                var proxyPac = ProxyPac.Create(this.fastGithubConfig, context.Request.Host);
                 context.Response.ContentType = "application/x-ns-proxy-autoconfig";
                 context.Response.Headers.Add("Content-Disposition", $"attachment;filename=proxy.pac");
                 await context.Response.WriteAsync(proxyPac);
@@ -44,25 +42,6 @@ namespace FastGithub.HttpServer.HttpMiddlewares
             {
                 await next(context);
             }
-        }
-
-        /// <summary>
-        /// 创建proxypac脚本
-        /// </summary>
-        /// <param name="proxyHost"></param>
-        /// <returns></returns>
-        private string CreateProxyPac(HostString proxyHost)
-        {
-            var buidler = new StringBuilder();
-            buidler.AppendLine("function FindProxyForURL(url, host){");
-            buidler.AppendLine($"    var fastgithub = 'PROXY {proxyHost}';");
-            foreach (var domain in fastGithubConfig.GetDomainPatterns())
-            {
-                buidler.AppendLine($"    if (shExpMatch(host, '{domain}')) return fastgithub;");
-            }
-            buidler.AppendLine("    return 'DIRECT';");
-            buidler.AppendLine("}");
-            return buidler.ToString();
         }
     }
 }

@@ -51,8 +51,38 @@ namespace FastGithub.HttpServer.HttpMiddlewares
             {
                 var scheme = context.Request.Scheme;
                 var destinationPrefix = GetDestinationPrefix(scheme, host, domainConfig.Destination);
-                var httpClient = httpClientFactory.CreateHttpClient(host.Host, domainConfig);
-                var error = await httpForwarder.SendAsync(context, destinationPrefix, httpClient, ForwarderRequestConfig.Empty, HttpTransformer.Empty);
+                var canRetry = IsSafeMethod(context.Request.Method);
+                var maxAttempts = canRetry ? 3 : 1;
+                var error = ForwarderError.None;
+                for (var attempt = 1; attempt <= maxAttempts; attempt++)
+                {
+                    var httpClient = httpClientFactory.CreateHttpClient(host.Host, domainConfig);
+                    try
+                    {
+                        error = await httpForwarder.SendAsync(context, destinationPrefix, httpClient, ForwarderRequestConfig.Empty, HttpTransformer.Empty);
+                    }
+                    catch (Exception ex) when (canRetry == true && attempt < maxAttempts && context.Response.HasStarted == false)
+                    {
+                        logger.LogWarning($"{host.Host}请求异常({ex.Message})，切换到下一个候选IP重试({attempt}/{maxAttempts - 1})");
+                        error = ForwarderError.Request;
+                        await Task.Delay(100, context.RequestAborted);
+                        continue;
+                    }
+
+                    if (error == ForwarderError.None ||
+                        context.Response.HasStarted == true ||
+                        context.RequestAborted.IsCancellationRequested == true)
+                    {
+                        break;
+                    }
+
+                    // 首字节/吞吐超时已经上报该候选失败，安全方法再试一次会自动换下一个候选IP
+                    if (attempt < maxAttempts)
+                    {
+                        logger.LogWarning($"{host.Host}请求失败({error})，切换到下一个候选IP重试({attempt}/{maxAttempts - 1})");
+                        await Task.Delay(100, context.RequestAborted);
+                    }
+                }
                 await HandleErrorAsync(context, error);
             }
             else
@@ -115,6 +145,16 @@ namespace FastGithub.HttpServer.HttpMiddlewares
             var result = new Uri(baseUri, destination).ToString();
             logger.LogInformation($"{defaultValue} => {result}");
             return result;
+        }
+
+        /// <summary>
+        /// 是否为可自动重试的安全方法
+        /// </summary>
+        /// <param name="method"></param>
+        /// <returns></returns>
+        private static bool IsSafeMethod(string method)
+        {
+            return HttpMethods.IsGet(method) || HttpMethods.IsHead(method) || HttpMethods.IsOptions(method);
         }
 
         /// <summary>

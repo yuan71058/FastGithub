@@ -1,0 +1,58 @@
+# FastGithub v2.6.4 发布说明
+
+发布日期：2026-12-22
+
+本版本为 **探测校验与无管理员降级版**：实现 P0/P1/P2 三组能力——HTTP 响应层校验与假边缘拉黑、候选池按域名族隔离、GitHub 官方 IP 段同步、网段分散取样、请求阶段首字节/吞吐超时切换候选、IPv6 路由闸门与 raw/pages IPv6 候选、无管理员 PAC 降级模式、升级包签名校验。
+
+## 更新内容
+
+### P0：探测校验与候选池隔离
+
+- **HTTP 响应层校验**：TCP+TLS 握手成功后按域名族继续校验 HTTP 响应：
+  - GitHub 网页族（`github.com`、`www.github.com`、`gist.github.com`、`codeload.github.com`、`githubstatus.com`）：`GET /` 返回 2xx/3xx/429 视为正常，其余 4xx/5xx 判定为假边缘。
+  - `api.github.com`：`GET /meta` 返回 2xx/429 视为正常，3xx/4xx/5xx 判定为假边缘，避免错误边缘把 `/meta` 301 跳转到 `github.com/meta`。
+  - `uploads.github.com`：`POST /` 返回 301 或 5xx 判定为假边缘，2xx/3xx/4xx（非 301）视为正常。
+  - `raw.githubusercontent.com` 等用户内容、`githubassets` 与 Pages 族只做 TLS 校验，不因根路径状态码误杀。
+  - HTTP 校验超时只降级为 TLS 可用，不拉黑。
+- **假边缘短期拉黑 15 分钟**：按「域名+IP」记录，不随手动刷新清空。
+- **候选池按域名族隔离**：新增 `HostFamilies` 分类，主站、`*.githubusercontent.com`、`*.githubassets.com`、`*.github.io`、`uploads.github.com` 各自使用独立种子；探测缓存与失败拉黑也按域名隔离，避免同一 IP 在不同域名族间互相污染。
+
+### P1：官方 IP 段、网段分散与请求阶段超时
+
+- **同步 `api.github.com/meta`**：后台服务启动后立即同步、之后每 6 小时同步一次；解析官方 `/32` 及 `/24~/30` 网段的可用 IPv4 候选，仅注入主站/API 与 Pages 族，缓存到 `githubmeta.txt`，失败保留旧数据。
+- **探测取样按网段分散**：单域名候选超过 16 个时按 /24（IPv6 按 /48）网段轮流取样，避免集中在同一网段。
+- **请求阶段首字节/吞吐看门狗**：新增 `RequestWatchdogStream`，首字节超过 10 秒、读取空闲超过 12 秒或 10 秒窗口内吞吐不足 4KB 即中断连接，并按域名上报该候选失败；GET/HEAD/OPTIONS 安全方法由反向代理自动切换下一个候选重试（最多 3 次尝试）。
+
+### P2：IPv6、PAC 降级与签名校验
+
+- **IPv6 路由闸门**：通过 UDP 路由探测判断本机是否有 IPv6 出网能力（5 分钟缓存）；只有 raw/用户内容与 Pages 族且在具备 IPv6 路由时才加入 `2606:50c0:8000~8003::154/153` IPv6 候选，主站与上传入口保持 IPv4。
+- **无管理员 PAC 降级模式**：Windows 未以管理员运行时不再加载 WinDivert 驱动，改为监听本地 HTTP 代理（默认 `127.0.0.1:38457`）并通过 `http://127.0.0.1:45678/proxy.pac` 提供 PAC；后台自动写入当前用户 `AutoConfigURL` 并暂存/恢复原代理设置；CA 证书在无法写入本机受信任根时退回当前用户受信任根。管理员环境可通过 `FASTGITHUB_PAC_FALLBACK=1` 强制验证该模式。
+- **升级包签名校验**：发布目录附带 `SHA256SUMS.txt` 与 `SHA256SUMS.txt.sig`（RSA-2048 + SHA-256）；托盘菜单新增「校验升级包」，选择 zip 后自动校验校验文件签名与包 SHA-256。
+  - 项目内提供 `tools/sign-release.ps1`（签名，使用本地私钥 `tools/release-signing.key.xml`，已加入 `.gitignore` 不提交）与 `tools/verify-release.ps1`（使用公钥复核）。
+
+## 升级说明
+
+- 直接覆盖运行目录下的 `fastgithub.exe`、`FastGithub.UI.exe` 与 `README.md`，重启 `FastGithub.UI.exe` 即可。
+- 版本号：2.6.3 → **2.6.4**；`ipaddresses.json` 带版本校验，旧快照会自动失效并重新解析。
+- 管理员模式继续使用 DNS/TCP 透明拦截；非管理员模式自动切换为本地 HTTP 代理 + PAC，无需安装驱动。
+- 下载升级包后建议同时下载 `SHA256SUMS.txt` 与 `SHA256SUMS.txt.sig`，在托盘菜单「校验升级包」中校验后再覆盖。
+
+## 下载
+
+- Gitee 发行版（推荐国内使用）：<https://gitee.com/yuan71058/fast-github/releases>
+- GitHub Releases：<https://github.com/yuan71058/FastGithub/releases>
+
+| 平台 | 文件 | 大小 |
+|---|---|---|
+| Windows x64（含 UI） | `fastgithub_win-x64.zip` | 17.38 MB |
+| Linux x64 | `fastgithub_linux-x64.zip` | 16.75 MB |
+| Linux arm64 | `fastgithub_linux-arm64.zip` | 16.02 MB |
+| macOS x64 | `fastgithub_osx-x64.zip` | 16.77 MB |
+| macOS arm64 | `fastgithub_osx-arm64.zip` | 16.13 MB |
+
+校验文件：`SHA256SUMS.txt`、`SHA256SUMS.txt.sig`
+
+## 已知问题
+
+- 部分网络出口到 Fastly 网段（`151.101.x`、`185.199.x`）仍存在严重丢包或端口超时；本版本请求看门狗会在慢连接时中断并切换候选，但线路完全不通时仍需更换网络出口或稍后重试。
+- 无管理员 PAC 降级模式依赖当前用户 WinINet 代理设置（`AutoConfigURL`），仅对使用系统代理设置的浏览器/组件生效；Firefox 等独立代理实现需手动将代理设为 `127.0.0.1:38457` 或使用系统代理。

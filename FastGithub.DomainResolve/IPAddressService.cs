@@ -7,6 +7,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -15,29 +16,50 @@ namespace FastGithub.DomainResolve
     /// <summary>
     /// IP服务
     /// 域名IP关系缓存10分钟
-    /// IPEndPoint时延缓存5分钟
-    /// IPEndPoint连接超时5秒
+    /// IPEndPoint时延缓存5分钟（按域名隔离，同一IP在不同域名族的探测结果不共用）
+    /// IPEndPoint连接超时4秒，TLS握手后按域名族做HTTP响应层校验
     /// </summary>
     sealed class IPAddressService
     {
         private record DomainAddress(string Domain, IPAddress Address);
+        private record AddressProbeKey(string Host, IPEndPoint EndPoint);
+        private record FailedAddressKey(string Host, IPAddress Address);
+        private record BadEdgeKey(string Host, IPAddress Address);
+
         private readonly TimeSpan domainAddressExpiration = TimeSpan.FromMinutes(10d);
         private readonly IMemoryCache domainAddressCache = new MemoryCache(Options.Create(new MemoryCacheOptions()));
 
         private record AddressElapsed(IPAddress Address, TimeSpan Elapsed);
         private readonly TimeSpan problemElapsedExpiration = TimeSpan.FromMinutes(1d);
         private readonly TimeSpan normalElapsedExpiration = TimeSpan.FromMinutes(5d);
+
         // TCP连接+TLS握手共用这段超时：线路抖动时TLS握手可能需要3~4秒，2秒会把慢但可用的IP判成不可用
         private readonly TimeSpan connectTimeout = TimeSpan.FromSeconds(4d);
 
         /// <summary>
-        /// 请求阶段失败的IP，短期不再参与排序
+        /// HTTP响应层校验的超时。超时只把候选降级为TLS可用，不拉黑，避免线路抖动误杀慢IP
         /// </summary>
-        // 请求阶段失败的IP短期拉黑时长：线路抖动时可用IP也可能偶发超时，90秒会误伤太久
+        private static readonly TimeSpan httpProbeTimeout = TimeSpan.FromMilliseconds(2500d);
+
+        /// <summary>
+        /// 请求阶段失败的IP短期不再参与排序
+        /// </summary>
         private readonly TimeSpan failedExpiration = TimeSpan.FromSeconds(30d);
+
+        /// <summary>
+        /// 假边缘IP拉黑时长：状态码证明走到了错误站点时，15分钟内不再作为该域名候选
+        /// </summary>
+        private readonly TimeSpan badEdgeExpiration = TimeSpan.FromMinutes(15d);
 
         private readonly IMemoryCache addressElapsedCache = new MemoryCache(Options.Create(new MemoryCacheOptions()));
         private readonly IMemoryCache failedAddressCache = new MemoryCache(Options.Create(new MemoryCacheOptions()));
+        private readonly IMemoryCache failedAnyHostCache = new MemoryCache(Options.Create(new MemoryCacheOptions()));
+        private readonly IMemoryCache badEdgeCache = new MemoryCache(Options.Create(new MemoryCacheOptions()));
+
+        /// <summary>
+        /// 每个域名单轮最多探测的候选数；超过时按网段分散取样，避免集中在同一个/24段
+        /// </summary>
+        private const int MAX_PROBE_CANDIDATES = 16;
 
         /// <summary>
         /// 全局探测并发上限：域名内候选IP是并行探测的，12个域名×8个候选会瞬时打出近百个TLS握手，
@@ -58,6 +80,7 @@ namespace FastGithub.DomainResolve
 
         /// <summary>
         /// 清空IP缓存，强制后续重新解析与测速
+        /// 假边缘拉黑与请求失败拉黑有自己的短时效，不随刷新清空
         /// </summary>
         public void ClearCache()
         {
@@ -66,23 +89,65 @@ namespace FastGithub.DomainResolve
         }
 
         /// <summary>
-        /// 上报请求阶段连接失败的IP
-        /// 测速通过不代表后续请求一定可用，失败后短期降权，避免持续选中同一个坏IP
+        /// 上报请求阶段连接失败的IP（全局）
         /// </summary>
         /// <param name="address"></param>
         public void ReportFailure(IPAddress address)
         {
-            this.failedAddressCache.Set(address, default(object), this.failedExpiration);
+            this.failedAnyHostCache.Set(address, default(object), this.failedExpiration);
         }
 
         /// <summary>
-        /// 判断IP是否已被上报失败（短期拉黑）
+        /// 上报某个域名请求阶段连接失败的IP，只影响该域名的候选池
+        /// </summary>
+        /// <param name="host">域名</param>
+        /// <param name="address"></param>
+        public void ReportFailure(string host, IPAddress address)
+        {
+            this.failedAddressCache.Set(new FailedAddressKey(host, address), default(object), this.failedExpiration);
+        }
+
+        /// <summary>
+        /// 判断IP是否已被上报失败（全局）
         /// </summary>
         /// <param name="address"></param>
         /// <returns></returns>
         public bool IsFailed(IPAddress address)
         {
-            return this.failedAddressCache.TryGetValue(address, out _);
+            return this.failedAnyHostCache.TryGetValue(address, out _);
+        }
+
+        /// <summary>
+        /// 判断IP是否已被该域名上报失败
+        /// </summary>
+        /// <param name="host"></param>
+        /// <param name="address"></param>
+        /// <returns></returns>
+        public bool IsFailed(string host, IPAddress address)
+        {
+            return this.failedAddressCache.TryGetValue(new FailedAddressKey(host, address), out _) ||
+                this.failedAnyHostCache.TryGetValue(address, out _);
+        }
+
+        /// <summary>
+        /// 标记假边缘IP：探测阶段HTTP状态码证明走到了错误站点
+        /// </summary>
+        /// <param name="host"></param>
+        /// <param name="address"></param>
+        public void ReportBadEdge(string host, IPAddress address)
+        {
+            this.badEdgeCache.Set(new BadEdgeKey(host, address), default(object), this.badEdgeExpiration);
+        }
+
+        /// <summary>
+        /// 判断IP是否已被该域名拉黑为假边缘
+        /// </summary>
+        /// <param name="host"></param>
+        /// <param name="address"></param>
+        /// <returns></returns>
+        public bool IsBadEdge(string host, IPAddress address)
+        {
+            return this.badEdgeCache.TryGetValue(new BadEdgeKey(host, address), out _);
         }
 
         /// <summary>
@@ -115,33 +180,34 @@ namespace FastGithub.DomainResolve
         /// <returns></returns>
         private async Task<IPAddress[]> GetAddressesCoreAsync(DnsEndPoint dnsEndPoint, IEnumerable<IPAddress> oldAddresses, bool hostsOnly, CancellationToken cancellationToken)
         {
+            var host = dnsEndPoint.Host;
             var ipEndPoints = new HashSet<IPEndPoint>();
 
-            // 历史未过期的IP节点（忽略历史持久化里可能残留的IPv6，本机网络不可达，探测只会白等超时）
+            // 历史未过期的IP节点
             foreach (var address in oldAddresses)
             {
-                if (address.AddressFamily != AddressFamily.InterNetwork)
+                if (IsAddressAllowed(host, address) == false)
                 {
                     continue;
                 }
 
-                var domainAddress = new DomainAddress(dnsEndPoint.Host, address);
+                var domainAddress = new DomainAddress(host, address);
                 if (this.domainAddressCache.TryGetValue(domainAddress, out _))
                 {
                     ipEndPoints.Add(new IPEndPoint(address, dnsEndPoint.Port));
                 }
             }
 
-            // 新解析出的IP节点（在线hosts源优先，需要时补充DNS结果）
+            // 新解析出的IP节点（在线hosts源优先，需要时补充DNS结果与官方meta候选）
             await foreach (var address in this.dnsClient.ResolveAsync(dnsEndPoint, fastSort: false, cancellationToken, hostsOnly))
             {
-                if (address.AddressFamily != AddressFamily.InterNetwork)
+                if (IsAddressAllowed(host, address) == false)
                 {
                     continue;
                 }
 
                 ipEndPoints.Add(new IPEndPoint(address, dnsEndPoint.Port));
-                var domainAddress = new DomainAddress(dnsEndPoint.Host, address);
+                var domainAddress = new DomainAddress(host, address);
                 this.domainAddressCache.Set(domainAddress, default(object), this.domainAddressExpiration);
             }
 
@@ -150,7 +216,18 @@ namespace FastGithub.DomainResolve
                 return Array.Empty<IPAddress>();
             }
 
-            var addressElapsedTasks = ipEndPoints.Select(item => this.GetAddressElapsedAsync(item, dnsEndPoint, cancellationToken));
+            // 假边缘与请求失败候选不进入本轮探测；全部被拉黑时返回空，让上层回退其它解析路径
+            var candidates = ipEndPoints
+                .Where(item => this.IsBadEdge(host, item.Address) == false && this.IsFailed(host, item.Address) == false)
+                .ToArray();
+
+            if (candidates.Length == 0)
+            {
+                return Array.Empty<IPAddress>();
+            }
+
+            var probeEndPoints = PickSpread(candidates, MAX_PROBE_CANDIDATES);
+            var addressElapsedTasks = probeEndPoints.Select(item => this.GetAddressElapsedAsync(item, dnsEndPoint, cancellationToken));
             var addressElapseds = await Task.WhenAll(addressElapsedTasks);
 
             var usableAddresses = addressElapseds
@@ -159,17 +236,106 @@ namespace FastGithub.DomainResolve
                 .Select(item => item.Address)
                 .ToArray();
 
-            // 全部探测失败时退回候选集合，而不是返回空：
+            // 全部探测失败时退回未被拉黑的候选集合，而不是返回空：
             // 网络抖动会让探测在短时间内把所有IP都判为不可用，但实际请求可能仍然成功。
             // 退回后由实际请求去验证，失败的IP会被ReportFailure拉黑，不会长期占用候选。
             if (usableAddresses.Length == 0)
             {
-                return ipEndPoints.Select(item => item.Address).ToArray();
+                return candidates.Select(item => item.Address).ToArray();
             }
 
             return usableAddresses;
         }
 
+        /// <summary>
+        /// 该域名族下的地址是否允许进入候选池
+        /// IPv6只允许raw/pages族且主机具备IPv6路由时使用
+        /// </summary>
+        /// <param name="host"></param>
+        /// <param name="address"></param>
+        /// <returns></returns>
+        private static bool IsAddressAllowed(string host, IPAddress address)
+        {
+            if (address.AddressFamily == AddressFamily.InterNetwork)
+            {
+                return true;
+            }
+
+            if (address.AddressFamily == AddressFamily.InterNetworkV6)
+            {
+                return HostFamilies.AllowsIpv6(host) && Ipv6Support.IsAvailable();
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// 候选超过上限时按网段分散取样：每个网段轮流取一个，避免探测集中在同一个/24段
+        /// </summary>
+        /// <param name="candidates">按优先级排列的候选</param>
+        /// <param name="maxCount">最大取样数</param>
+        /// <returns></returns>
+        private static IPEndPoint[] PickSpread(IPEndPoint[] candidates, int maxCount)
+        {
+            if (candidates.Length <= maxCount)
+            {
+                return candidates;
+            }
+
+            var groups = new Dictionary<string, List<IPEndPoint>>(StringComparer.Ordinal);
+            var groupOrder = new List<string>();
+            foreach (var item in candidates)
+            {
+                var subnet = GetSubnetKey(item.Address);
+                if (groups.TryGetValue(subnet, out var list) == false)
+                {
+                    list = new List<IPEndPoint>();
+                    groups.Add(subnet, list);
+                    groupOrder.Add(subnet);
+                }
+                list.Add(item);
+            }
+
+            var result = new List<IPEndPoint>(maxCount);
+            var index = 0;
+            while (result.Count < maxCount)
+            {
+                var added = false;
+                foreach (var subnet in groupOrder)
+                {
+                    var list = groups[subnet];
+                    if (index < list.Count && result.Count < maxCount)
+                    {
+                        result.Add(list[index]);
+                        added = true;
+                    }
+                }
+
+                if (added == false)
+                {
+                    break;
+                }
+                index += 1;
+            }
+
+            return result.ToArray();
+        }
+
+        /// <summary>
+        /// 获取地址所在网段键：IPv4按/24，IPv6按/48
+        /// </summary>
+        /// <param name="address"></param>
+        /// <returns></returns>
+        private static string GetSubnetKey(IPAddress address)
+        {
+            var bytes = address.GetAddressBytes();
+            if (address.AddressFamily == AddressFamily.InterNetwork)
+            {
+                return $"{bytes[0]}.{bytes[1]}.{bytes[2]}";
+            }
+
+            return $"{bytes[0]:x2}{bytes[1]:x2}:{bytes[2]:x2}{bytes[3]:x2}:{bytes[4]:x2}{bytes[5]:x2}";
+        }
 
         /// <summary>
         /// 获取IP节点的时延
@@ -180,13 +346,16 @@ namespace FastGithub.DomainResolve
         /// <returns></returns>
         private async Task<AddressElapsed> GetAddressElapsedAsync(IPEndPoint endPoint, DnsEndPoint dnsEndPoint, CancellationToken cancellationToken)
         {
-            // 请求阶段已上报失败的IP，短期内直接视为不可用
-            if (this.failedAddressCache.TryGetValue(endPoint.Address, out _))
+            var host = dnsEndPoint.Host;
+
+            // 请求阶段失败或已判定假边缘的IP，短期内直接视为不可用
+            if (this.IsFailed(host, endPoint.Address) || this.IsBadEdge(host, endPoint.Address))
             {
                 return new AddressElapsed(endPoint.Address, TimeSpan.MaxValue);
             }
 
-            if (this.addressElapsedCache.TryGetValue<AddressElapsed>(endPoint, out var addressElapsed))
+            var cacheKey = new AddressProbeKey(host, endPoint);
+            if (this.addressElapsedCache.TryGetValue<AddressElapsed>(cacheKey, out var addressElapsed))
             {
                 return addressElapsed;
             }
@@ -203,14 +372,29 @@ namespace FastGithub.DomainResolve
                     await socket.ConnectAsync(endPoint, linkedTokenSource.Token);
 
                     // TCP可连接不代表HTTPS可用：被干扰的IP常常能完成TCP握手，随后在TLS阶段被重置
-                    if (await CanHandshakeAsync(socket, dnsEndPoint.Host, linkedTokenSource.Token) == false)
+                    using var sslStream = await HandshakeAsync(socket, host, linkedTokenSource.Token);
+                    if (sslStream == null)
                     {
                         addressElapsed = new AddressElapsed(endPoint.Address, TimeSpan.MaxValue);
-                        return this.addressElapsedCache.Set(endPoint, addressElapsed, this.problemElapsedExpiration);
+                        return this.addressElapsedCache.Set(cacheKey, addressElapsed, this.problemElapsedExpiration);
                     }
 
-                    addressElapsed = new AddressElapsed(endPoint.Address, stopWatch.Elapsed);
-                    return this.addressElapsedCache.Set(endPoint, addressElapsed, this.normalElapsedExpiration);
+                    // 时延只算TCP+TLS握手，HTTP校验的耗时不计入排序时延
+                    var elapsed = stopWatch.Elapsed;
+
+                    if (HostFamilies.NeedHttpProbe(host) == true)
+                    {
+                        var probeResult = await ProbeHttpAsync(sslStream, host, cancellationToken);
+                        if (probeResult == HttpProbeResult.BadEdge)
+                        {
+                            this.ReportBadEdge(host, endPoint.Address);
+                            addressElapsed = new AddressElapsed(endPoint.Address, TimeSpan.MaxValue);
+                            return this.addressElapsedCache.Set(cacheKey, addressElapsed, this.problemElapsedExpiration);
+                        }
+                    }
+
+                    addressElapsed = new AddressElapsed(endPoint.Address, elapsed);
+                    return this.addressElapsedCache.Set(cacheKey, addressElapsed, this.normalElapsedExpiration);
                 }
                 catch (Exception ex)
                 {
@@ -218,7 +402,7 @@ namespace FastGithub.DomainResolve
 
                     addressElapsed = new AddressElapsed(endPoint.Address, TimeSpan.MaxValue);
                     var expiration = IsLocalNetworkProblem(ex) ? this.problemElapsedExpiration : this.normalElapsedExpiration;
-                    return this.addressElapsedCache.Set(endPoint, addressElapsed, expiration);
+                    return this.addressElapsedCache.Set(cacheKey, addressElapsed, expiration);
                 }
                 finally
                 {
@@ -237,11 +421,11 @@ namespace FastGithub.DomainResolve
         /// <param name="socket">已建立连接的socket</param>
         /// <param name="host">SNI域名</param>
         /// <param name="cancellationToken"></param>
-        /// <returns></returns>
-        private static async Task<bool> CanHandshakeAsync(Socket socket, string host, CancellationToken cancellationToken)
+        /// <returns>握手成功返回可继续做HTTP校验的SslStream，否则返回null</returns>
+        private static async Task<SslStream?> HandshakeAsync(Socket socket, string host, CancellationToken cancellationToken)
         {
-            using var stream = new NetworkStream(socket, ownsSocket: false);
-            using var sslStream = new SslStream(stream, leaveInnerStreamOpen: true, ValidateCertificateChain);
+            var stream = new NetworkStream(socket, ownsSocket: false);
+            var sslStream = new SslStream(stream, leaveInnerStreamOpen: true, ValidateCertificateChain);
             try
             {
                 await sslStream.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
@@ -249,12 +433,175 @@ namespace FastGithub.DomainResolve
                     TargetHost = host,
                     RemoteCertificateValidationCallback = ValidateCertificateChain
                 }, cancellationToken);
-                return true;
+                return sslStream;
             }
             catch (Exception)
             {
+                sslStream.Dispose();
+                return null;
+            }
+        }
+
+        private enum HttpProbeResult
+        {
+            /// <summary>响应码符合域名族判据</summary>
+            Ok,
+            /// <summary>明确走到了错误站点（假边缘）</summary>
+            BadEdge,
+            /// <summary>超时/断开等无法下结论，保留TLS可用</summary>
+            Inconclusive,
+        }
+
+        /// <summary>
+        /// HTTP响应层校验：按域名族使用独立状态码判据
+        /// github网页族：GET /，2xx/3xx/429为正常，其余4xx/5xx判假边缘；
+        /// uploads：POST /，301表示走错站点，2xx/3xx/4xx(非301)正常；
+        /// raw/pages等族不在此调用，只保留TLS校验。
+        /// </summary>
+        /// <param name="sslStream"></param>
+        /// <param name="host"></param>
+        /// <param name="cancellationToken"></param>
+        /// <returns></returns>
+        private static async Task<HttpProbeResult> ProbeHttpAsync(SslStream sslStream, string host, CancellationToken cancellationToken)
+        {
+            var family = HostFamilies.Get(host);
+            var isApi = string.Equals(host, "api.github.com", StringComparison.OrdinalIgnoreCase);
+            var request = family == GithubHostFamily.Uploads
+                ? $"POST / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: FastGithub-Probe/1.0\r\nAccept: */*\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                : $"GET {(isApi ? "/meta" : "/")} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: FastGithub-Probe/1.0\r\nAccept: */*\r\nConnection: close\r\n\r\n";
+
+            try
+            {
+                using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeoutSource.CancelAfter(httpProbeTimeout);
+                var token = timeoutSource.Token;
+
+                var requestBytes = Encoding.ASCII.GetBytes(request);
+                await sslStream.WriteAsync(requestBytes.AsMemory(), token).ConfigureAwait(false);
+                await sslStream.FlushAsync(token).ConfigureAwait(false);
+
+                var buffer = new byte[512];
+                var count = 0;
+                while (count < buffer.Length)
+                {
+                    var read = await sslStream.ReadAsync(buffer.AsMemory(count, buffer.Length - count), token).ConfigureAwait(false);
+                    if (read <= 0)
+                    {
+                        break;
+                    }
+
+                    count += read;
+                    if (HasStatusLine(buffer, count))
+                    {
+                        break;
+                    }
+                }
+
+                if (count == 0 || TryParseStatusCode(buffer.AsSpan(0, count), out var statusCode) == false)
+                {
+                    return HttpProbeResult.Inconclusive;
+                }
+
+                if (family == GithubHostFamily.Uploads)
+                {
+                    if (statusCode == 301 || statusCode >= 500)
+                    {
+                        return HttpProbeResult.BadEdge;
+                    }
+
+                    return statusCode >= 200 && statusCode < 500
+                        ? HttpProbeResult.Ok
+                        : HttpProbeResult.Inconclusive;
+                }
+
+                if (isApi == true)
+                {
+                    // api.github.com 的根路径在错误边缘上会301到 github.com/meta；
+                    // 用 /meta 只有官方API边缘才返回2xx/429，可据此排除假边缘
+                    if (statusCode == 429 || (statusCode >= 200 && statusCode < 300))
+                    {
+                        return HttpProbeResult.Ok;
+                    }
+
+                    if (statusCode >= 300 && statusCode < 600)
+                    {
+                        return HttpProbeResult.BadEdge;
+                    }
+
+                    return HttpProbeResult.Inconclusive;
+                }
+
+                if (statusCode == 429 || (statusCode >= 200 && statusCode < 400))
+                {
+                    return HttpProbeResult.Ok;
+                }
+
+                if (statusCode >= 400 && statusCode < 600)
+                {
+                    return HttpProbeResult.BadEdge;
+                }
+
+                return HttpProbeResult.Inconclusive;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested == false)
+            {
+                // HTTP首包超时只降级，不拉黑
+                return HttpProbeResult.Inconclusive;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception)
+            {
+                return HttpProbeResult.Inconclusive;
+            }
+        }
+
+        /// <summary>
+        /// 是否已经读到完整状态行
+        /// </summary>
+        /// <param name="buffer"></param>
+        /// <param name="count"></param>
+        /// <returns></returns>
+        private static bool HasStatusLine(byte[] buffer, int count)
+        {
+            for (var i = 1; i < count; i++)
+            {
+                if (buffer[i - 1] == '\r' && buffer[i] == '\n')
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// 从HTTP响应首行解析状态码
+        /// </summary>
+        /// <param name="data"></param>
+        /// <param name="statusCode"></param>
+        /// <returns></returns>
+        private static bool TryParseStatusCode(ReadOnlySpan<byte> data, out int statusCode)
+        {
+            statusCode = 0;
+            var space = data.IndexOf((byte)' ');
+            if (space < 0 || space + 4 > data.Length)
+            {
                 return false;
             }
+
+            var code = data.Slice(space + 1, 3);
+            for (var i = 0; i < code.Length; i++)
+            {
+                if (code[i] < (byte)'0' || code[i] > (byte)'9')
+                {
+                    return false;
+                }
+            }
+
+            statusCode = (code[0] - '0') * 100 + (code[1] - '0') * 10 + (code[2] - '0');
+            return true;
         }
 
         /// <summary>
