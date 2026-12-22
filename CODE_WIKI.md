@@ -1,6 +1,6 @@
 # FastGithub Code Wiki
 
-> 项目版本：2.6.4 | 目标框架：.NET 7.0 | 许可证：MIT
+> 项目版本：2.7 | 目标框架：.NET 7.0 | 许可证：MIT
 
 ---
 

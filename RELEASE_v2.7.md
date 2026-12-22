@@ -1,4 +1,4 @@
-# FastGithub v2.6.4 发布说明
+# FastGithub v2.7 发布说明
 
 发布日期：2026-12-22
 
@@ -33,7 +33,7 @@
 ## 升级说明
 
 - 直接覆盖运行目录下的 `fastgithub.exe`、`FastGithub.UI.exe` 与 `README.md`，重启 `FastGithub.UI.exe` 即可。
-- 版本号：2.6.3 → **2.6.4**；`ipaddresses.json` 带版本校验，旧快照会自动失效并重新解析。
+- 版本号：2.6.3 → **2.7**；`ipaddresses.json` 带版本校验，旧快照会自动失效并重新解析。
 - 管理员模式继续使用 DNS/TCP 透明拦截；非管理员模式自动切换为本地 HTTP 代理 + PAC，无需安装驱动。
 - 下载升级包后建议同时下载 `SHA256SUMS.txt` 与 `SHA256SUMS.txt.sig`，在托盘菜单「校验升级包」中校验后再覆盖。
 

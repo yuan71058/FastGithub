@@ -1,6 +1,6 @@
 # FastGithub
 
-![Version](https://img.shields.io/badge/version-2.6.4-blue)
+![Version](https://img.shields.io/badge/version-2.7-blue)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-informational)
 ![Framework](https://img.shields.io/badge/.NET-7.0-512BD4)
 ![UI](https://img.shields.io/badge/UI-WPF%20(net45)-9E9E9E)
@@ -484,7 +484,7 @@ cd ./publish && ./pack.sh      # 生成 fastgithub_osx-*.zip
 
 ### 发布签名与校验
 
-v2.6.4 起每个发行版附带 `SHA256SUMS.txt` 与 `SHA256SUMS.txt.sig`（RSA-2048 + SHA-256）：
+v2.7 起每个发行版附带 `SHA256SUMS.txt` 与 `SHA256SUMS.txt.sig`（RSA-2048 + SHA-256）：
 
 ```powershell
 # 打包完成后生成校验文件并签名（私钥 tools/release-signing.key.xml 仅保存在本地，已加入 .gitignore）
@@ -552,7 +552,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\Update-FastGithubIp.ps1 -Root E
 
 ## 更新日志
 
-### v2.6.4 (2026-12-22)
+### v2.7 (2026-12-22)
 
 **探测校验与无管理员降级版**：按域族隔离候选池和 HTTP 响应层校验，接入 GitHub 官方 IP 段，并对请求阶段增加首字节/吞吐看门狗、IPv6 路由闸门、PAC 降级模式和升级包签名校验。
 
