@@ -8,7 +8,7 @@
 
 GitHub 加速神器：解决 GitHub 打不开、头像与 Releases 无法加载、`git clone` / `pull` / `push` 失败等问题。
 
-无需在浏览器里手动设置代理，Windows 下通过内核级数据包拦截实现**透明加速**，Linux / macOS 下以本地正向代理方式工作。
+无需在浏览器里手动设置代理，Windows 下通过内核级数据包拦截实现**透明加速**（无管理员权限时自动降级为本地 HTTP 正向代理 + PAC），Linux / macOS 下以本地正向代理方式工作。
 
 ---
 
@@ -79,18 +79,19 @@ Kestrel 反向代理（TLS 中间人 + YARP 转发 + SSH/Git 隧道）
 上游服务器（github.com 等，最优 IP）
 ```
 
-**IP 选路**：后台服务每 60 秒对已知 IP 做两段探测——**TCP 连接 + TLS 握手**，都通过才进入延迟排序，按延迟升序返回；结果持久化到 `ipaddresses.json`。
+**IP 选路**：后台服务每 60 秒对已知 IP 做两段探测——**TCP 连接 + TLS 握手**（共用 4 秒超时），之后按域名族继续做 **HTTP 响应层校验**：GitHub 网页族接受 `GET /` 的 2xx/3xx/429，`api.github.com` 要求 `GET /meta` 返回 2xx/429，`uploads.github.com` 用 `POST /` 排除 301 与 5xx，raw/用户内容与 Pages 族只验 TLS；全部通过才进入延迟排序（时延只算 TCP+TLS），按延迟升序返回，结果持久化到 `ipaddresses.json`。
 
 > [!IMPORTANT]
-> 只测 TCP 是不够的。被干扰的 IP 常常能完成 TCP 甚至 TLS 握手，但后续 HTTP 阶段收不到数据；如果按 TCP 延迟排序，这类 IP 反而因为"延迟低"被持续选中，表现为页面时好时坏、部分请求 502。因此探测以 TLS 握手成功作为可用性门槛。
+> 只测 TCP 甚至只测 TLS 都不够。被干扰的 IP 可能完成握手后返回错误站点：`uploads.github.com` 的错误边缘会 301 到 `github.com/repos/...`，`api.github.com` 的错误边缘会 301 到 `github.com/meta`。因此探测先以 TLS 作门槛，再按域名族校验 HTTP 状态码；确认走错站点的假边缘 IP 按「域名+IP」拉黑 15 分钟，不随刷新清空。
 
-失败恢复分三层：
+失败恢复分四层：
 
 | 层级 | 机制 |
 |------|------|
 | DNS 查询阶段 | 同一个公共 DNS 连续 3 次查询失败即熔断 5 分钟。部分网络的 53 端口能建立 TCP 连接但查询报文被重置，只测 TCP 无法发现，必须按查询结果熔断 |
-| 测速阶段 | TCP 或 TLS 任一段失败 → 记为不可用，缓存 1 分钟（网络整体不可达时）或 5 分钟；若全部候选都探测失败，则退回候选集合交给实际请求验证，而不是判定该域名无 IP。全局同时最多进行 16 个探测（`SemaphoreSlim`），避免一次刷新打出上百个 TLS 握手把抖动中的线路进一步打垮 |
-| 请求阶段 | 上游连接失败 → `ReportFailure` 把该 IP 拉黑 30 秒，立即从候选列表剔除，不再参与排序 |
+| 测速阶段 | TCP/TLS 失败或 HTTP 校验判定假边缘 → 记为不可用；全局同时最多进行 16 个探测（`SemaphoreSlim`），避免一次刷新打出上百个 TLS 握手把抖动中的线路进一步打垮；候选超过 16 个时按 /24（IPv6 按 /48）网段分散取样 |
+| 请求阶段 | 连接失败或看门狗超时（首字节 10 秒、读取空闲 12 秒、10 秒窗口吞吐不足 4KB、写入 20 秒）→ 按域名拉黑该 IP 30 秒，立即从该域名候选列表剔除；GET/HEAD/OPTIONS 安全方法自动重试切换下一个候选，最多 3 次尝试 |
+| 启动/刷新阶段 | 后台每 6 小时同步 `api.github.com/meta` 官方网段，失败保留旧数据；在线 hosts 源与官方候选合并后统一探测 |
 
 单 IP 连接超时 4 秒（TCP + TLS 握手共用），出站总预算 14 秒，在预算内按候选多轮重试（每轮间隔 250ms），最多 4 个并发连接、错峰 250ms 发起，避免线路抖动时首次握手超时直接 502。全部 IP 不可用时抛出聚合异常并触发一次 IP 刷新。
 
@@ -98,11 +99,11 @@ Kestrel 反向代理（TLS 中间人 + YARP 转发 + SSH/Git 隧道）
 
 **刷新调度**：同一时刻只允许一轮刷新或后台测速在跑，避免多轮 `ClearCache` 与测速并发互相踩踏。手动 / 启动 / 定时刷新优先级最高，会取消正在进行的自动刷新和后台周期测速后立即执行；请求失败触发的自动刷新不排队（已有刷新在跑时直接跳过），并设 60 秒预算与 90 秒冷却，防止长时间占用网络或抖动期间反复整轮刷新。刷新时 hosts 源拉取与测速并行，最多等 hosts 2.5 秒就开测，慢源超时不再占用刷新预算。
 
-**IP 来源优先级**：在线 hosts 源（默认 `https://raw.hellogithub.com/hosts.json`，JSON 数组格式 `[["ip","domain"],...]`）覆盖的域名**优先使用 hosts 源 IP**，并追加内置候选池（hosts 源经常只给一个 IP，单点一旦被阻断就没有备选）；全部不可用时才回退 DNS；hosts 源未覆盖的域名走 DNS。hosts 匹配支持**通配符向上覆盖**：仅对显式通配父域名（`github.io`）做向上匹配（覆盖 `x.github.io`），其余子域名未精确命中时走 DNS 回退（避免 `uploads.github.com` 之类独立子服务误用 `github.com` 的 IP），因此绝大多数域名不再需要 DNS 回退。hosts 源单源超时 6 秒，双源并行合并，慢源超时不影响另一源。
+**IP 来源优先级**：在线 hosts 源（默认 `https://raw.hellogithub.com/hosts.json`，JSON 数组格式 `[["ip","domain"],...]`）覆盖的域名**优先使用 hosts 源 IP**，并追加内置候选池与官方 meta 候选（hosts 源经常只给一个 IP，单点一旦被阻断就没有备选）；hosts 与内置候选都不可用时才回退 DNS；hosts 源未覆盖的域名走 DNS。候选池按域名族隔离：`HostFamilies` 将域名分为 Web、UserContent、Assets、Pages、Uploads、Other，`uploads.github.com` 使用独立种子，不混用主站或 meta 候选。hosts 匹配只对显式通配父域名（`github.io`）做向上匹配（覆盖 `x.github.io`），其余子域名未精确命中时走 DNS 回退（避免 `uploads.github.com` 误用 `github.com` 的 IP）。hosts 源单源超时 6 秒，双源并行合并，慢源超时不影响另一源。
 
-**DNS 回退**：先问本地 `dnscrypt-proxy`（加密 DNS，限时 1.5 秒，有结果就不再等公共 DNS）；无结果再并行查询 `FallbackDns`（223.5.5.5 / 210.2.4.8 / 180.76.76.76 / 119.29.29.29 / 8.8.8.8，单次查询限时 2.5 秒）。公共 DNS 可用性探测同样并行。解析结果与候选池**只保留 IPv4**，IPv6 地址在 DNS 解析、历史快照加载、候选合并三处统一剔除（本机 IPv6 入口不可达，保留只会让探测和请求白等超时）。
+**DNS 回退**：先问本地 `dnscrypt-proxy`（加密 DNS，限时 1.5 秒，有结果就不再等公共 DNS）；无结果再并行查询 `FallbackDns`（223.5.5.5 / 210.2.4.8 / 180.76.76.76 / 119.29.29.29 / 8.8.8.8，单次查询限时 2.5 秒）。公共 DNS 可用性探测同样并行。DNS 查询结果只取 IPv4；IPv6 通过 UDP 路由探测判断本机出网能力（5 分钟缓存），仅在具备 IPv6 路由时对 raw/用户内容与 Pages 族加入受控 IPv6 种子（`2606:50c0:8000~8003::154/153`），主站、上传入口与无 IPv6 路由主机统一剔除 IPv6。
 
-hosts 源与 DNS 都没给出可用 IP 时，`github.com` / `api.github.com` / `gist.github.com` / `codeload.github.com` 还有一层内置候选池兜底（每个域名 2~6 个官方入口 IP），同样要经过两段探测才会被选中。Fastly 托管的域名另有内置候选池：`*.githubusercontent.com` 追加 `185.199.108~111.133` 与通用 Fastly anycast（`151.101.{1,65,129,193}.194`）；`github.githubassets.com` 追加 `185.199.108~111.154` 与 anycast；`*.github.io` 追加 `185.199.108~111.153` 与 anycast，单个边缘 IP 失效时自动切到其它候选。
+**内置候选与官方网段**：`github.com` / `api.github.com` / `gist.github.com` / `codeload.github.com` 有固定官方入口种子，并合并从 `https://api.github.com/meta` 同步的官方网段（启动后及每 6 小时刷新一次，缓存到 `githubmeta.txt`，仅注入主站/API 与 Pages 族）；`uploads.github.com` 使用独立种子 `20.205.243.161` / `140.82.112.14` / `140.82.113.14`。Fastly 托管的域名另有内置候选池：`*.githubusercontent.com` 追加 `185.199.108~111.133` 与通用 Fastly anycast（`151.101.{1,65,129,193}.194`）；`github.githubassets.com` 追加 `185.199.108~111.154` 与 anycast；`*.github.io` 追加 `185.199.108~111.153` 与 anycast。所有候选同样要经过 TCP+TLS 与对应域名族的 HTTP 校验才会被选中，单个边缘 IP 失效时自动切到其它候选。
 
 **平台差异**
 
@@ -110,28 +111,32 @@ hosts 源与 DNS 都没给出可用 IP 时，`github.com` / `api.github.com` / `
 |------|---------|---------------|
 | DNS 劫持 | WinDivert 内核级拦截 | 不使用（依赖系统代理） |
 | TCP 端口重写 | WinDivert 内核级改写 | 不使用 |
-| 监听方式 | 本地 2000 起（HTTP/HTTPS）、3000 起（SSH）、9418 透明反向代理，客户端仍连 80/443/22/9418 | `HttpProxyPort`（默认 38457）正向代理 |
-| CA 证书安装 | 自动（Windows 证书存储） | Linux 自动（需 root）；macOS 需手动信任 |
-| 额外配置 | 无需设置系统代理 | 需手动设置系统代理 |
+| 监听方式 | 管理员模式：本地 2000 起（HTTP）、2001 起（HTTPS）、3000 起（SSH）、9418 透明反向代理，客户端仍连 80/443/22/9418；非管理员 PAC 降级模式：本地 HTTP 正向代理 38457 + 内部端口 45678 提供 `/proxy.pac` | `HttpProxyPort`（默认 38457）正向代理 |
+| CA 证书安装 | 自动（本机证书存储；无权限时退回当前用户受信任根） | Linux 自动（需 root）；macOS 需手动信任 |
+| 额外配置 | 管理员模式无需设置系统代理；PAC 降级模式自动写入当前用户 `AutoConfigURL`（退出时恢复） | 需手动设置系统代理 |
 
 ---
 
 ## 功能特性
 
 - 域名纯净 IP 解析 + IP 测速，自动选择最快线路
-- 可用性以 **TCP + TLS 握手**双重探测判定，避免把"TCP 能连但 HTTPS 不通"的 IP 选为最快
-- 请求阶段失败的 IP 自动熔断 30 秒，不再反复选中同一个坏 IP
+- 可用性以 **TCP + TLS 握手 + 按域名族 HTTP 响应层校验**判定，避免把 TCP/TLS 能通但返回错误站点的假边缘 IP 选为最快；假边缘按「域名+IP」拉黑 15 分钟
+- 请求阶段失败或慢连接按域名熔断 30 秒，并通过首字节（10s）/读取空闲（12s）/吞吐窗口（10s 至少 4KB）/写入（20s）看门狗中断切换候选；GET/HEAD/OPTIONS 最多重试 3 次
 - 出站连接在 14 秒预算内多轮重枚举候选重试，单 IP 握手超时 4 秒，抖动线路下不直接 502
-- GitHub 核心域名（github / api / gist / codeload）内置候选 IP 池兜底；Fastly 托管的 `*.githubusercontent.com`、`github.githubassets.com`、`*.github.io` 追加 185.199.x 与通用 anycast 候选
-- 在线 hosts 源解析：覆盖的域名仅使用 hosts 源 IP，未覆盖的走 DNS 回退；支持通配符向上覆盖（`github.io` 覆盖 `*.github.io`）
-- DNS 回退并行查询：优先本地 dnscrypt-proxy，无结果再并行问公共 DNS；解析与候选只保留 IPv4，剔除不可达的 IPv6
+- GitHub 核心域名（github / api / gist / codeload）内置候选 IP 池兜底，并每 6 小时同步 `api.github.com/meta` 官方网段；Fastly 托管的 `*.githubusercontent.com`、`github.githubassets.com`、`*.github.io` 追加 185.199.x 与通用 anycast 候选；`uploads.github.com` 使用独立边缘种子
+- 候选池按域名族隔离，探测缓存按「域名+IP」隔离；候选超过 16 个时按 /24（IPv6 按 /48）网段分散取样
+- IPv6 路由闸门：仅 raw/用户内容与 Pages 族在本机具备 IPv6 出网路由时启用 IPv6 种子，主站/上传入口保持 IPv4
+- Windows 非管理员自动降级为本地 HTTP 代理 + PAC 模式（不加载 WinDivert 驱动，退出时恢复原代理设置），管理员可用 `FASTGITHUB_PAC_FALLBACK=1` 强制验证
+- 升级包签名与校验：`SHA256SUMS.txt` + RSA-2048 签名，托盘「校验升级包」先验签再比对 zip 的 SHA-256
+- 在线 hosts 源解析：覆盖的域名优先使用 hosts 源 IP 并追加内置候选，未覆盖的走 DNS 回退；支持通配符向上覆盖（仅 `github.io` 覆盖 `*.github.io`）
+- DNS 回退并行查询：优先本地 dnscrypt-proxy，无结果再并行问公共 DNS；DNS 结果只取 IPv4，IPv6 仅按上述路由闸门对受控种子启用
 - 刷新与后台测速互斥：手动刷新会抢占自动刷新/后台测速，自动刷新有 60 秒预算、90 秒冷却且不排队；hosts 拉取与测速并行，不阻塞刷新
 - 全局探测并发上限 16，避免刷新探测本身把拥塞线路打垮
 - 域名级 TLS 配置：是否发送 SNI、SNI 模板、忽略证书名不匹配
 - Google CDN 资源替换，解决国外站点 js/css 加载失败
 - HTTPS / HTTP / SSH / Git 协议全支持
 - 开机自启（可选）、启动后最小化（可选）
-- 系统托盘常驻：更新 IP / 检测更新 / 设置 / 关闭
+- 系统托盘常驻：更新 IP / 检测更新 / 校验升级包 / 设置 / 关闭应用
 - 托盘「更新IP」仅从在线 hosts 源刷新；无法连接任何 IP 时自动触发完整刷新
 - 实时流量统计与日志查看
 
@@ -142,10 +147,10 @@ hosts 源与 DNS 都没给出可用 IP 时，`github.com` / `api.github.com` / `
 ### Windows（推荐）
 
 1. 下载发布包并解压 —— [Gitee 发行版](https://gitee.com/yuan71058/fast-github/releases)（国内推荐）／ [GitHub Releases](https://github.com/yuan71058/FastGithub/releases)，选 `fastgithub_win-x64.zip`
-2. **以管理员身份**运行 `FastGithub.UI.exe`（驱动加载与证书安装需要管理员权限）
+2. 运行 `FastGithub.UI.exe`：推荐**以管理员身份**启动以加载驱动并启用透明加速；非管理员启动会自动降级为本地 HTTP 代理 + PAC 模式，无需安装驱动或手动设置系统代理
 3. 界面切到「设置」页（或托盘右键 →「设置」），按需开启开机自启、自动更新 IP 等选项
 
-Windows 下无需配置任何系统代理，浏览器与 git 直接生效。
+Windows 下（管理员透明模式或自动 PAC 降级模式）无需手动配置系统代理，浏览器与 git 即可生效。
 
 ### Windows 服务
 
@@ -188,12 +193,12 @@ docker-compose up -d
 
 | 端口 | 平台 | 说明 |
 |------|------|------|
-| 2000 起 | Windows | HTTP 反向代理（被占用时向后顺延，并在日志中提示） |
-| 2001 起 | Windows | HTTPS 反向代理（在 HTTP 端口之后继续分配） |
-| 3000 起 | Windows | SSH 反向代理（客户端仍连 `github.com:22`，被占用时向后顺延并提示） |
-| 9418 | Windows | Git 协议反向代理 |
-| 45678 | Windows | **UI 内部通信**（`/ping`、`/flowStatistics`、`/refresh-ip`），不是代理端口；被占用时向上顺延，UI 会自动探测 |
-| 38457 | Linux / macOS | HTTP 正向代理端口（`HttpProxyPort`），同时作为 UDP 日志默认端口 |
+| 2000 起 | Windows（透明拦截模式） | HTTP 反向代理（被占用时向后顺延，并在日志中提示） |
+| 2001 起 | Windows（透明拦截模式） | HTTPS 反向代理（在 HTTP 端口之后继续分配） |
+| 3000 起 | Windows（透明拦截模式） | SSH 反向代理（客户端仍连 `github.com:22`，被占用时向后顺延并提示） |
+| 9418 | Windows（透明拦截模式） | Git 协议反向代理 |
+| 45678 | Windows | **UI 内部通信**（`/ping`、`/flowStatistics`、`/refresh-ip`）及 PAC 降级模式的 `/proxy.pac`；不是代理端口，被占用时向上顺延，UI 会自动探测 |
+| 38457 | Linux / macOS、Windows PAC 降级模式 | HTTP 正向代理端口（`HttpProxyPort`），同时作为 UDP 日志默认端口 |
 | 5533 起 | 全平台 | 本地 `dnscrypt-proxy` 加密 DNS（自动选取可用端口） |
 
 | 路径 | 说明 |
@@ -203,6 +208,9 @@ docker-compose up -d
 | `appsettings.json` / `appsettings/*.json` | 主配置与按域名分组的子配置 |
 | `logs/log.txt` | 运行日志（按天滚动） |
 | `dnsendpoints.json` | 已测速端点的持久化缓存 |
+| `ipaddresses.json` | 已验证 IP 快照（带版本标记，版本升级后自动失效重解析） |
+| `githubmeta.txt` | `api.github.com/meta` 官方网段本地缓存 |
+| `pac-fallback.state` | Windows PAC 降级模式保存的原代理设置，用于退出时恢复 |
 | `%AppData%\WindivertDotnet\v222\x64\` | Windows 驱动释放目录（见下节） |
 
 ---
@@ -214,7 +222,7 @@ docker-compose up -d
 ```jsonc
 {
   "FastGithub": {
-    "HttpProxyPort": 38457,        // 正向代理端口，Linux/macOS 使用
+    "HttpProxyPort": 38457,        // 正向代理端口，Linux/macOS 与 Windows PAC 降级模式使用
     "FallbackDns": [               // 备用 DNS，必须支持 TCP（本机到其 TCP 53 需可达，否则查询会失败）
       "223.5.5.5:53",
       "210.2.4.8:53",
@@ -301,7 +309,7 @@ C:\Users\<用户名>\AppData\Roaming\WindivertDotnet\v222\x64\WinDivert64.sys
 
 **影响范围**：驱动只处理匹配过滤器的数据包——出站的 UDP 53（且域名命中配置）以及本机 loopback 上的 80/443/22/9418 TCP 连接，不会劫持其它流量。
 
-**权限要求**：加载内核驱动需要管理员权限。桌面模式请以管理员身份运行 `FastGithub.UI.exe`；服务模式下由 SYSTEM 账户加载。
+**权限要求**：加载内核驱动需要管理员权限。需要完整透明加速时请以管理员身份运行 `FastGithub.UI.exe`；Windows 非管理员运行时自动降级为本地 HTTP 代理 + PAC（不加载 WinDivert 驱动，写入当前用户 `AutoConfigURL` 并在退出时恢复）；服务模式下由 SYSTEM 账户加载。
 
 **杀软 / EDR 误报**：WinDivert 具备内核级抓包与改包能力，常被安全软件标记为风险驱动甚至拦截加载，导致 FastGithub 启动失败。如确认使用本软件，请将上述目录、`FastGithub.UI.exe`、`fastgithub.exe` 加入白名单。
 
@@ -325,8 +333,9 @@ rd /s /q "$env:AppData\WindivertDotnet"        # 删除释放目录，下次启�
 
 ### 系统代理与 hosts 冲突
 
-- Windows 启动时会把配置的域名追加到注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings` 的 `ProxyOverride`（退出时移除）。若系统已设置了全局代理，这些域名可能仍走原代理，此时日志会输出「由于系统设置了代理 … 无法加速 …」的提示。
-- 启动时若 `hosts` 文件中存在命中配置的域名条目，会被**注释掉**（行首加 `# `）以避免冲突。
+- Windows 管理员模式启动时会把配置的域名追加到注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings` 的 `ProxyOverride`（退出时移除）。若系统已设置了全局代理，这些域名可能仍走原代理，此时日志会输出「由于系统设置了代理 … 无法加速 …」的提示。
+- Windows PAC 降级模式会临时将当前用户 `AutoConfigURL` 设为 `http://127.0.0.1:45678/proxy.pac` 并把 `ProxyEnable` 置 0；退出时按 `pac-fallback.state` 恢复原值。仅对使用 WinINet 系统代理的浏览器/组件生效。
+- 启动时若 `hosts` 文件中存在命中配置的域名条目，会被**注释掉**（行首加 `# `）以避免冲突（PAC 降级模式不修改 hosts）。
 - > [!IMPORTANT]
   > 被注释的 hosts 行**不会在退出时自动还原**，需要手动编辑 `C:\Windows\System32\drivers\etc\hosts` 去掉行首的 `# `。
 
@@ -356,7 +365,8 @@ git config --global http.sslverify false
 
 **加速不生效**
 
-- Windows：确认系统代理未覆盖 GitHub 域名（查看 `ProxyOverride` 与日志中的冲突提示）；确认 hosts 中的相关条目已被注释。
+- Windows（管理员模式）：确认系统代理未覆盖 GitHub 域名（查看 `ProxyOverride` 与日志中的冲突提示）；确认 hosts 中的相关条目已被注释。
+- Windows（PAC 降级模式）：确认当前用户 `AutoConfigURL` 为 `http://127.0.0.1:45678/proxy.pac`（端口以日志为准）、`ProxyEnable=0`，且使用的是系统代理；Firefox 等独立代理实现需手动设置代理 `127.0.0.1:38457`。
 - Linux / macOS：确认系统代理已设置为 `http://127.0.0.1:38457`。
 
 **macOS 提示无法打开**

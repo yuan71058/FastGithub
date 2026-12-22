@@ -48,7 +48,7 @@
 | Linux x64 | `fastgithub_linux-x64.zip` | 16.75 MB |
 | Linux arm64 | `fastgithub_linux-arm64.zip` | 16.02 MB |
 | macOS x64 | `fastgithub_osx-x64.zip` | 16.77 MB |
-| macOS arm64 | `fastgithub_osx-arm64.zip` | 16.13 MB |
+| macOS arm64 | `fastgithub_osx-arm64.zip` | 16.14 MB |
 
 校验文件：`SHA256SUMS.txt`、`SHA256SUMS.txt.sig`
 

@@ -63,7 +63,9 @@ FastGithub.UI (独立进程，通过 HTTP + UDP 与主程序通信)
 | 文件 | 职责 |
 |------|------|
 | `Program.cs` | 入口点。设置工作目录、禁用 QuickEdit、构建 WebApplication |
-| `Startup.cs` | 配置主机、Kestrel、依赖注入、中间件管道 |
+| `Startup.cs` | 配置主机、Kestrel、依赖注入、中间件管道；PAC 降级模式跳过 `AddPacketIntercept()`，改为正向代理 + 反向代理监听 |
+| `WindowsRuntimeMode.cs` | 判断是否进入 PAC 降级模式：Windows 且非管理员，或环境变量 `FASTGITHUB_PAC_FALLBACK=1` |
+| `PacFallbackHostedService.cs` | PAC 降级模式后台服务：写入当前用户 `AutoConfigURL` 并暂存/恢复原代理设置（`pac-fallback.state`），通知 WinINet 刷新 |
 | `ServiceExtensions.cs` | 单实例运行（全局 Mutex）、Windows 服务/Linux systemd 服务安装 |
 
 #### 启动流程
@@ -86,17 +88,21 @@ Program.Main()
      → RequestLoggingMiddleware (请求日志)
      → HttpReverseProxyMiddleware (YARP 反向代理)
      → /flowStatistics 端点 (流量统计)
+     → /ping 端点 (UI 探测内部通信端口)
+     → /proxy.pac 端点 (PAC 降级模式的自动代理脚本)
+     → /refresh-ip 端点 (手动刷新 IP)
 ```
 
 #### Kestrel 监听器配置
 
-| 平台 | 监听端口 | 用途 |
+| 平台 / 模式 | 监听端口 | 用途 |
 |------|---------|------|
-| Windows | 2000 起 (HTTPS) | HTTPS 反向代理 |
-| Windows | 2000 起 (HTTP) | HTTP 反向代理 |
-| Windows | 3000 起 (SSH) | SSH 反向代理 |
-| Windows | 9418 (Git) | Git 协议反向代理 |
-| Linux/macOS | 38457 (HTTP) | 前向代理模式 |
+| Windows 管理员模式 | 2000 起 (HTTP)、2001 起 (HTTPS) | HTTP / HTTPS 反向代理（透明拦截） |
+| Windows 管理员模式 | 3000 起 (SSH) | SSH 反向代理（透明拦截） |
+| Windows 管理员模式 | 9418 (Git) | Git 协议反向代理（透明拦截） |
+| Windows 全模式 | 内部端口起（默认 45678） | UI 内部通信（`/ping`、`/flowStatistics`、`/refresh-ip`）与 `/proxy.pac` |
+| Windows PAC 降级模式 | 38457 (HTTP，`HttpProxyPort`) | 本地 HTTP 正向代理；同时保留 HTTP/SSH/Git 反向监听 |
+| Linux / macOS | 38457 (HTTP，`HttpProxyPort`) | 前向代理模式 |
 
 ---
 
@@ -167,7 +173,7 @@ Program.Main()
 | `DnsClient` | DNS 查询客户端：优先本地 dnscrypt-proxy（1.5s 限时），无结果再并行查 FallbackDns（2.5s 限时）；DNS 结果只取 IPv4；同一 DNS 连续 3 次失败熔断 5 分钟。种子候选按 `HostFamilies` 分池：主站/API用固定种子与 `GitHubMetaService` 官方段；`*.githubusercontent.com` / `*.githubassets.com` / `*.github.io` 附加各自 Fastly 边缘 IP（185.199.108~111.x）；raw/用户内容与 Pages 族在 IPv6 路由可用时追加 `2606:50c0:8000~8003::154/153`；`uploads.github.com` 独立种子为 20.205.243.161 / 140.82.112.14 / 140.82.113.14 |
 | `HostFamilies` / `Ipv6Support` | 域名族分类（Web/UserContent/Assets/Pages/Uploads/Other）与 IPv6 路由闸门（UDP 路由探测，5分钟缓存） |
 | `GitHubMetaService` | 每 6 小时直连 `https://api.github.com/meta` 同步官方网段，解析 /32 与 /24~/30 的可用 IPv4 候选，缓存到 `githubmeta.txt`，仅注入主站/API/Pages 族 |
-| `DomainResolver` | 高层域名解析器，带缓存、测速与刷新互斥（同一时刻只跑一轮刷新/测速）；候选合并按域名族过滤 IPv6/假边缘/失败 IP；`ReportFailure(endPoint, address)` 只影响该域名候选池 |
+| `DomainResolver` | 高层域名解析器，带缓存、测速与刷新互斥（同一时刻只跑一轮刷新/测速）；候选合并按域名族过滤 IPv6/假边缘/失败 IP；`ReportFailure(endPoint, address)` 只影响该域名候选池；缓存全部被过滤时回退 DnsClient 重新获取候选 |
 | `HostsService` | 在线 hosts 源（双源并行合并，单源超时 6s，原子替换映射）；仅对显式通配父域名（`github.io`）做向上覆盖（`github.io` 覆盖 `*.github.io`） |
 | `IPAddressService` | 探测：TCP + TLS（共用 4s 超时）后按域名族做 HTTP 响应层校验（Web：`GET /` 2xx/3xx/429 通过；`api.github.com`：`GET /meta` 2xx/429 通过；Uploads：`POST /` 非301/非5xx 通过；raw/pages 只验TLS）；假边缘拉黑 15 分钟；探测缓存按「域名+IP」隔离；候选超 16 个按 /24（IPv6 /48）网段分散取样；请求失败 IP 按域名拉黑 30s；全局探测并发上限 16（`SemaphoreSlim`） |
 | `PersistenceService` | 将已解析端点持久化到 `dnsendpoints.json`，已验证 IP 持久化到 `ipaddresses.json`（带 `ipaddresses.version` 版本隔离） |
@@ -196,8 +202,9 @@ DomainResolveHostedService（每 60 秒）
     → TestSpeedCoreAsync(并发 12)
       → 对每个已知端点:
         → IPAddressService.GetAddressesAsync()
-          → 合并历史 IP + 新解析 IP（hosts 源优先，未覆盖/不可用回退 DNS）
-          → TCP 连接(4s) + TLS 握手两段探测（受全局 16 并发信号量限制）
+          → 合并历史 IP + 新解析 IP（hosts 源优先，未覆盖/不可用回退 DNS，合并时过滤假边缘与失败 IP）
+          → TCP 连接 + TLS 握手（共用 4s 超时，受全局 16 并发信号量限制）
+          → TLS 成功后按域名族做 HTTP 响应层校验（2.5s 超时；假边缘拉黑 15 分钟）
           → 按延迟排序，过滤不可达 IP
         → 更新内存缓存
 ```
@@ -238,7 +245,7 @@ DomainResolveHostedService（每 60 秒）
 | `HttpClient` | 面向调用方的 HTTP 客户端，防循环转发，标记 User-Agent |
 | `HttpClientFactory` | 按域名+配置创建和缓存 Handler，自动过期管理 |
 | `HttpClientHandler` | 核心：DNS 解析 → 原始 TCP 连接 → TLS 握手 (可欺骗 SNI) → 证书验证；连接成功后用 `RequestWatchdogStream` 包装数据流并上报失败候选 |
-| `RequestWatchdogStream` | 请求阶段看门狗：首字节 10s、读取空闲 12s、10s 窗口吞吐低于 4KB 即中断连接并调用 `IDomainResolver.ReportFailure(endPoint, address)`，让上层重试切换下一候选 |
+| `RequestWatchdogStream` | 请求阶段看门狗：首字节 10s、读取空闲 12s、10s 窗口吞吐低于 4KB、写入单次 20s 即中断连接并调用 `IDomainResolver.ReportFailure(endPoint, address)`，让上层重试切换下一候选 |
 | `LifetimeHttpHandler` | 带定时器的自销毁 DelegatingHandler |
 | `LifetimeHttpHandlerCleaner` | 通过 WeakReference 跟踪，仅在无引用时 Dispose 底层 Handler |
 | `LifeTimeKey` | 缓存键 (domain + DomainConfig) |
@@ -260,7 +267,7 @@ HttpClient.SendAsync()
         → 创建 Socket → NetworkStream
         → 如果 HTTPS: SslStream.AuthenticateAsClient(targetHost=伪造SNI)
         → 自定义证书验证 (支持通配符匹配 + 名称不匹配忽略)
-        → RequestWatchdogStream 包装 (首字节10s / 空闲12s / 窗口吞吐4KB，超时上报该域名候选失败)
+        → RequestWatchdogStream 包装 (首字节10s / 读空闲12s / 10s窗口吞吐4KB / 写入20s，超时上报该域名候选失败)
 ```
 
 请求阶段超时或连接失败后，`HttpReverseProxyMiddleware` 对 GET/HEAD/OPTIONS 安全方法自动重试最多 2 次（共 3 次尝试），重试时 `DomainResolver.ResolveAsync` 已排除失败候选，从而切换到下一个候选 IP。
@@ -544,12 +551,19 @@ docker-compose up -d
 ### 5.6 构建与发布
 
 ```bash
-# 构建
-dotnet build FastGithub.sln -c Release
+# Windows：后端单文件 + UI
+dotnet publish FastGithub/FastGithub.csproj -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:PublishTrimmed=true -o publish/fastgithub_win-x64
+dotnet publish FastGithub.UI/FastGithub.UI.csproj -c Release -o publish/fastgithub_win-x64
 
-# 发布 (单文件)
-dotnet publish FastGithub/FastGithub.csproj -c Release -r win-x64 --self-contained
+# Linux / macOS：分别指定 FastGithub/FastGithub.csproj 与 -r linux-x64 / linux-arm64 / osx-x64 / osx-arm64
+dotnet publish FastGithub/FastGithub.csproj -c Release -r linux-x64 --self-contained -p:PublishSingleFile=true -p:PublishTrimmed=true -o publish/fastgithub_linux-x64
+
+# 发布包校验和签名（Windows PowerShell；签名后生成 SHA256SUMS.txt 与 .sig）
+powershell -ExecutionPolicy Bypass -File tools/sign-release.ps1 -Directory publish
+powershell -ExecutionPolicy Bypass -File tools/verify-release.ps1 -Directory publish
 ```
+
+完整五平台发布步骤与打包说明见 `README.md` 的「构建与开发」章节；`FastGithub.UI` 仅支持在 Windows 上构建。
 
 ---
 
@@ -592,7 +606,7 @@ dotnet publish FastGithub/FastGithub.csproj -c Release -r win-x64 --self-contain
 |------|---------|-------|
 | DNS 拦截 | WinDivert 内核级 | dnscrypt-proxy |
 | TCP 重写 | WinDivert 内核级 | 系统代理配置 |
-| 默认监听端口 | 2000 起（HTTP/HTTPS）、3000 起（SSH） | 38457 |
+| 默认监听端口 | 管理员模式 2000 起（HTTP/HTTPS）、3000 起（SSH）；PAC 降级模式 38457（HTTP 正向代理）+ 45678（`/proxy.pac` 与 UI 通信） | 38457 |
 | 证书安装 | 自动 (证书存储) | 自动 (update-ca-certificates) |
 
 ### 7.4 全局端口管理
@@ -608,3 +622,4 @@ dotnet publish FastGithub/FastGithub.csproj -c Release -r win-x64 --self-contain
 - 证书私钥不应泄露给他人
 - DNS 查询通过 dnscrypt-proxy 加密
 - 代理过程完全在国内完成，不涉及额外流量加密
+- 发布升级包采用 RSA-2048/SHA-256 签名：`SHA256SUMS.txt` 与 `.sig` 随包发布，UI「校验升级包」先验签再比对 zip 的 SHA-256；签名私钥 `tools/release-signing.key.xml` 仅保存在本地且已加入 `.gitignore`
