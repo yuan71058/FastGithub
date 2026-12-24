@@ -44,6 +44,7 @@ GitHub 加速神器：解决 GitHub 打不开、头像与 Releases 无法加载�
   - [系统代理与 hosts 冲突](#系统代理与-hosts-冲突)
 - [常见问题](#常见问题)
 - [构建与开发](#构建与开发)
+- [请作者喝可乐](#请作者喝可乐)
 - [免责声明与许可证](#免责声明与许可证)
 - [更新日志](#更新日志)
 
@@ -569,6 +570,16 @@ powershell -ExecutionPolicy Bypass -File .\tools\Update-FastGithubIp.ps1 -Root E
 更多实现细节见 [CODE_WIKI.md](CODE_WIKI.md)。
 
 主要依赖：`Yarp.ReverseProxy`、`DNS`、`WindivertDotnet`、`Serilog`、`LiveCharts.Wpf`（UI）。
+
+---
+
+## 请作者喝可乐
+
+如果 FastGithub 对你有帮助，欢迎请作者喝一瓶可乐，感谢支持！
+
+<img src=".github/assets/wechat-pay.png" alt="微信扫码请作者喝可乐" width="360" />
+
+微信扫码即可，金额随意，感谢你的支持。
 
 ---
 
