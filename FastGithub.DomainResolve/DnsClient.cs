@@ -34,6 +34,7 @@ namespace FastGithub.DomainResolve
 
         private readonly ConcurrentDictionary<string, SemaphoreSlim> semaphoreSlims = new();
         private readonly ConcurrentDictionary<IPEndPoint, int> dnsFailureCounts = new();
+        private readonly ConcurrentDictionary<string, byte> dnsLookupCacheKeys = new();
         private readonly IMemoryCache dnsStateCache = new MemoryCache(Options.Create(new MemoryCacheOptions()));
         private readonly IMemoryCache dnsLookupCache = new MemoryCache(Options.Create(new MemoryCacheOptions()));
 
@@ -166,6 +167,24 @@ namespace FastGithub.DomainResolve
         {
             (this.dnsLookupCache as MemoryCache)?.Compact(1.0);
             (this.dnsStateCache as MemoryCache)?.Compact(1.0);
+            this.dnsLookupCacheKeys.Clear();
+        }
+
+        /// <summary>
+        /// 清除指定域名的DNS查询缓存，用于单域名自动恢复时拿到最新解析结果
+        /// </summary>
+        /// <param name="host">域名</param>
+        public void ClearHostCache(string host)
+        {
+            var suffix = $"/{host}:";
+            foreach (var key in this.dnsLookupCacheKeys.Keys)
+            {
+                if (key.Contains(suffix, StringComparison.OrdinalIgnoreCase) == true &&
+                    this.dnsLookupCacheKeys.TryRemove(key, out _) == true)
+                {
+                    this.dnsLookupCache.Remove(key);
+                }
+            }
         }
 
         /// <summary>
@@ -508,6 +527,7 @@ namespace FastGithub.DomainResolve
                 using var linkedTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutSource.Token);
                 var result = await this.LookupCoreAsync(dns, endPoint, fastSort, linkedTokenSource.Token);
                 this.ReportDnsSuccess(dns);
+                this.dnsLookupCacheKeys.TryAdd(key, 0);
                 return this.dnsLookupCache.Set(key, result.Addresses, result.TimeToLive);
             }
             catch (OperationCanceledException)
@@ -524,6 +544,7 @@ namespace FastGithub.DomainResolve
                 this.logger.LogWarning($"{endPoint.Host}@{dns}->{ex.Message}");
                 this.ReportDnsFailure(dns);
                 var expiration = IsSocketException(ex) ? this.maxTimeToLive : this.minTimeToLive;
+                this.dnsLookupCacheKeys.TryAdd(key, 0);
                 return this.dnsLookupCache.Set(key, Array.Empty<IPAddress>(), expiration);
             }
             finally

@@ -20,10 +20,26 @@ namespace FastGithub.DomainResolve
         private const int MAX_MERGED_ADDRESS_COUNT = 8;
 
         /// <summary>
-        /// 自动刷新（请求全部失败时触发）的预算。此前自动刷新没有超时，
-        /// 实测会跑 2~3 分钟并和手动刷新并发叠跑，把网络和并发槽一起打满。
+        /// 自动刷新（请求全部失败时触发）的预算。
+        /// 与手动刷新（UI侧95秒）对齐：此前只有60秒，实测一整轮刷新需要 60~70 秒，
+        /// 自动刷新每次都卡在预算边界超时（51/52 个域名），只剩最后一个域名的旧IP可用。
         /// </summary>
-        private static readonly TimeSpan autoRefreshTimeout = TimeSpan.FromSeconds(60d);
+        private static readonly TimeSpan autoRefreshTimeout = TimeSpan.FromSeconds(95d);
+
+        /// <summary>
+        /// 后台周期测速的预算：周期性复核不需要跑满整轮，给自动刷新让路
+        /// </summary>
+        private static readonly TimeSpan backgroundTestTimeout = TimeSpan.FromSeconds(60d);
+
+        /// <summary>
+        /// 单域名定向恢复探测的冷却：同一域名失败请求可能并发很多，短冷却避免重复探测风暴
+        /// </summary>
+        private static readonly TimeSpan domainRefreshCooldown = TimeSpan.FromSeconds(8d);
+
+        /// <summary>
+        /// 单域名定向恢复探测的超时
+        /// </summary>
+        private static readonly TimeSpan domainRefreshTimeout = TimeSpan.FromSeconds(18d);
 
         private readonly DnsClient dnsClient;
         private readonly PersistenceService persistence;
@@ -31,6 +47,11 @@ namespace FastGithub.DomainResolve
         private readonly HostsService hostsService;
         private readonly ILogger<DomainResolver> logger;
         private readonly ConcurrentDictionary<DnsEndPoint, IPAddress[]> dnsEndPointAddress = new();
+
+        /// <summary>
+        /// 每个域名上次定向恢复探测的时间（Environment.TickCount64）
+        /// </summary>
+        private readonly ConcurrentDictionary<DnsEndPoint, long> domainRefreshTicks = new();
 
         /// <summary>
         /// 同一时刻只允许一轮刷新在跑，避免清缓存与测速互相踩踏
@@ -99,20 +120,23 @@ namespace FastGithub.DomainResolve
         /// <returns></returns>
         public async IAsyncEnumerable<IPAddress> ResolveAsync(DnsEndPoint endPoint, [EnumeratorCancellation] CancellationToken cancellationToken)
         {
+            IPAddress[]? cachedAddresses = null;
+            var yielded = false;
+
             if (this.dnsEndPointAddress.TryGetValue(endPoint, out var addresses) && addresses.Length > 0)
             {
-                var anyUsable = false;
+                cachedAddresses = addresses;
                 foreach (var address in addresses)
                 {
                     if (this.addressService.IsBadEdge(endPoint.Host, address) == false &&
                         this.addressService.IsFailed(endPoint.Host, address) == false)
                     {
-                        anyUsable = true;
+                        yielded = true;
                         yield return address;
                     }
                 }
 
-                if (anyUsable == true)
+                if (yielded == true)
                 {
                     yield break;
                 }
@@ -123,10 +147,41 @@ namespace FastGithub.DomainResolve
             }
 
             // 缓存为空或全部被拉黑时，回退到 DnsClient 重新获取候选（同样过滤假边缘与失败IP）
+            var fallbackAddresses = new List<IPAddress>();
             await foreach (var address in this.dnsClient.ResolveAsync(endPoint, fastSort: true, cancellationToken))
             {
+                fallbackAddresses.Add(address);
                 if (this.addressService.IsBadEdge(endPoint.Host, address) == false &&
                     this.addressService.IsFailed(endPoint.Host, address) == false)
+                {
+                    yielded = true;
+                    yield return address;
+                }
+            }
+
+            if (yielded == true)
+            {
+                yield break;
+            }
+
+            // 所有候选都被短期标记为失败时，仍然把候选交给实际请求去验证：
+            // 失败标记只持续30秒，若网络已经恢复，等待标记过期前请求只能空转14秒后失败；
+            // 这里先试一次，真正不可用的IP会再次被上报失败，不会长期占用候选
+            if (cachedAddresses != null)
+            {
+                foreach (var address in cachedAddresses)
+                {
+                    if (this.addressService.IsBadEdge(endPoint.Host, address) == false)
+                    {
+                        yield return address;
+                    }
+                }
+            }
+
+            foreach (var address in fallbackAddresses)
+            {
+                if (cachedAddresses?.Contains(address) != true &&
+                    this.addressService.IsBadEdge(endPoint.Host, address) == false)
                 {
                     yield return address;
                 }
@@ -147,7 +202,7 @@ namespace FastGithub.DomainResolve
             }
 
             this.backgroundTestCancelSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            this.backgroundTestCancelSource.CancelAfter(autoRefreshTimeout);
+            this.backgroundTestCancelSource.CancelAfter(backgroundTestTimeout);
             try
             {
                 await this.TestSpeedCoreAsync(this.backgroundTestCancelSource.Token).ConfigureAwait(false);
@@ -261,16 +316,26 @@ namespace FastGithub.DomainResolve
 
         /// <summary>
         /// 刷新所有域名的IP（清空所有缓存并重新解析测速）
-        /// 由连接失败自动触发：不排队、有预算，已有刷新在跑时直接跳过
+        /// 由连接失败自动触发：抢占后台周期测速、有预算，未能执行时返回Skipped且不消耗调用方的冷却
         /// </summary>
         /// <param name="cancellationToken"></param>
         /// <returns></returns>
         public async Task<RefreshIpResult> RefreshAsync(CancellationToken cancellationToken = default)
         {
-            if (await this.refreshLocker.WaitAsync(0).ConfigureAwait(false) == false)
+            // 已经有自动刷新在跑时直接返回Skipped，不再空等刷新锁
+            if (this.autoRefreshCancelSource != null)
             {
                 this.logger.LogInformation("已有IP刷新正在进行，跳过本次自动刷新");
-                return new RefreshIpResult();
+                return new RefreshIpResult { Skipped = true };
+            }
+
+            // 抢占后台周期测速：后台测速会占着刷新锁最长60秒，此前这里直接 WaitAsync(0) 跳过，
+            // 导致请求失败触发的自动刷新经常根本没执行，用户只能手动点“立即更新IP”
+            this.backgroundTestCancelSource?.Cancel();
+            if (await this.refreshLocker.WaitAsync(TimeSpan.FromSeconds(5d), cancellationToken).ConfigureAwait(false) == false)
+            {
+                this.logger.LogInformation("后台测速未在5秒内让出刷新锁，本次自动刷新跳过（不消耗冷却，稍后可重试）");
+                return new RefreshIpResult { Skipped = true };
             }
 
             try
@@ -429,6 +494,7 @@ namespace FastGithub.DomainResolve
 
         /// <summary>
         /// 上报某个域名请求阶段连接失败的IP，只从该域名的候选列表移除，避免污染其它域名族
+        /// 同时对该域名发起一次定向恢复探测（秒级完成，带短冷却）
         /// </summary>
         /// <param name="endPoint">域名节点</param>
         /// <param name="address">失败的IP</param>
@@ -441,6 +507,74 @@ namespace FastGithub.DomainResolve
                 this.dnsEndPointAddress[endPoint] = addresses
                     .Where(item => item.Equals(address) == false)
                     .ToArray();
+            }
+
+            // 请求阶段确认某个入口不可用后，立刻对该域名做定向恢复探测：
+            // 不用等一整轮全局刷新（几十秒，且会清空所有域名缓存、和后台测速抢锁），
+            // 通常几秒内就能换到其它可用入口；这也是此前“需要手动更新IP才能继续访问”的主要缺口
+            _ = this.RefreshDomainAsync(endPoint);
+        }
+
+        /// <summary>
+        /// 刷新单个域名的候选IP（请求阶段出现失败时自动触发的定向快速恢复）
+        /// 只影响该域名，不占用全局刷新锁，也不会清空其它域名的缓存
+        /// </summary>
+        /// <param name="endPoint">域名节点</param>
+        /// <param name="cancellationToken"></param>
+        /// <returns>是否完成了一次恢复探测并更新了候选列表</returns>
+        public async Task<bool> RefreshDomainAsync(DnsEndPoint endPoint, CancellationToken cancellationToken = default)
+        {
+            var now = Environment.TickCount64;
+            var last = this.domainRefreshTicks.GetOrAdd(endPoint, long.MinValue);
+            if (last != long.MinValue && now - last < (long)domainRefreshCooldown.TotalMilliseconds)
+            {
+                return false;
+            }
+
+            // 抢占冷却窗口：并发请求同时触发时只有一个真正去探测
+            if (this.domainRefreshTicks.TryUpdate(endPoint, now, last) == false)
+            {
+                return false;
+            }
+
+            try
+            {
+                this.dnsEndPointAddress.TryGetValue(endPoint, out var oldAddresses);
+                oldAddresses ??= Array.Empty<IPAddress>();
+
+                // 清掉该域名的DNS查询缓存，避免旧的解析结果拖住恢复
+                this.dnsClient.ClearHostCache(endPoint.Host);
+
+                using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeoutSource.CancelAfter(domainRefreshTimeout);
+
+                var newAddresses = await this.addressService
+                    .GetAddressesAsync(endPoint, oldAddresses, timeoutSource.Token, recover: true)
+                    .ConfigureAwait(false);
+
+                // recover 探测全部失败时返回空：说明网络仍不可用，保留原候选与失败标记
+                if (newAddresses.Length == 0)
+                {
+                    return false;
+                }
+
+                // 本次探测确认可用的IP清除请求失败标记，使其可以重新进入候选
+                this.addressService.ClearFailures(endPoint.Host, newAddresses);
+                var merged = MergeAddresses(endPoint.Host, newAddresses, oldAddresses);
+                this.dnsEndPointAddress[endPoint] = merged;
+
+                var topAddresses = string.Join(", ", merged.Take(MAX_IP_COUNT).Select(item => item.ToString()));
+                this.logger.LogInformation($"{endPoint.Host}:{endPoint.Port} 已自动切换候选IP->[{topAddresses}]");
+                return true;
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+            catch (Exception ex)
+            {
+                this.logger.LogWarning($"{endPoint.Host}定向恢复探测异常：{ex.Message}");
+                return false;
             }
         }
 

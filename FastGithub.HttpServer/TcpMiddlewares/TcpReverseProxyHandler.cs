@@ -18,7 +18,7 @@ namespace FastGithub.HttpServer.TcpMiddlewares
     {
         private readonly IDomainResolver domainResolver;
         private readonly DnsEndPoint endPoint;
-        private readonly TimeSpan connectTimeout = TimeSpan.FromSeconds(10d);
+        private readonly TimeSpan connectTimeout = TimeSpan.FromSeconds(4d);
 
         /// <summary>
         /// tcp协议代理处理者
@@ -62,12 +62,16 @@ namespace FastGithub.HttpServer.TcpMiddlewares
                     using var timeoutTokenSource = new CancellationTokenSource(connectTimeout);
                     using var linkedTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutTokenSource.Token);
                     await socket.ConnectAsync(address, endPoint.Port, linkedTokenSource.Token);
-                    return new NetworkStream(socket, ownsSocket: false);
+                    this.domainResolver.ReportSuccess(endPoint, address);
+                    // ownsSocket:true：连接关闭时必须同时释放socket，否则SSH/Git隧道会泄漏连接
+                    return new NetworkStream(socket, ownsSocket: true);
                 }
                 catch (Exception ex)
                 {
                     socket.Dispose();
                     cancellationToken.ThrowIfCancellationRequested();
+                    // 上报失败会触发该域名的定向恢复探测，避免下一个连接继续踩同一个坏入口
+                    this.domainResolver.ReportFailure(endPoint, address);
                     innerExceptions.Add(ex);
                 }
             }

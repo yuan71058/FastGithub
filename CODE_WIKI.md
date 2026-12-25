@@ -214,10 +214,13 @@ DomainResolveHostedService（每 60 秒）
 | 入口 | 方法 | 预算 | 并发策略 |
 |------|------|------|----------|
 | 手动/启动/定时（`/refresh-ip`） | `RefreshHostsAsync` | 95 秒（Startup 端 `CancellationTokenSource`） | 最高优先级：先取消正在跑的自动刷新与后台测速，再获取互斥锁 |
-| 请求全部失败自动触发 | `RefreshAsync` | 60 秒 | 90 秒冷却（`autoRefreshCooldown`）；尝试无等待获取锁，已有刷新在进行则直接跳过 |
-| 后台周期测速 | `TestSpeedAsync` | 60 秒 | 尝试无等待获取锁，拿不到则本轮跳过 |
+| 请求全部失败自动触发 | `RefreshAsync` | 95 秒（`autoRefreshTimeout`） | 90 秒冷却（`autoRefreshCooldown`）；先取消后台周期测速，再最多等 5 秒拿锁，拿不到返回 `Skipped = true` 且不消耗冷却；已有自动刷新在跑时直接返回 `Skipped` |
+| 后台周期测速 | `TestSpeedAsync` | 60 秒（`backgroundTestTimeout`） | 尝试无等待获取锁，拿不到则本轮跳过 |
+| 请求阶段单域名失败定向恢复 | `RefreshDomainAsync` | 18 秒（`domainRefreshTimeout`） | 不占全局刷新锁；按域名 8 秒冷却（`domainRefreshCooldown`），清该域名 DNS 查询缓存后用 `recover: true` 强制复测候选，清除验证可用 IP 的失败标记并合并更新候选，日志「已自动切换候选IP」 |
 
-刷新流程（两者一致）：`ClearCache()` → 启动 hosts 源刷新 → 最多等 hosts 2.5 秒 → `TestSpeedCoreAsync` → 等待 hosts 结果并汇总。测速超时采用软超时：预算用完立即返回已完成的结果（`timedOut: true`），后台任务随取消令牌结束。
+刷新流程（手动/自动/后台）：`ClearCache()` → 启动 hosts 源刷新 → 最多等 hosts 2.5 秒 → `TestSpeedCoreAsync` → 等待 hosts 结果并汇总。测速超时采用软超时：预算用完立即返回已完成的结果（`timedOut: true`），后台任务随取消令牌结束。
+
+定向恢复流程（`RefreshDomainAsync`）：`DnsClient.ClearHostCache(host)` → `IPAddressService.GetAddressesAsync(..., recover: true)`（忽略失败标记与已缓存不可用结果，强制重新 TCP+TLS+HTTP 校验，使用 12 个独立探测并发槽，不受全局 16 并发限制）→ `ClearFailures` 清除验证可用 IP 的失败标记 → `MergeAddresses` 合并并写回 `dnsEndPointAddress`。`ReportFailure(endPoint, address)` 在把 IP 从该域名候选移除并写入 30 秒失败标记的同时，会作废该 IP 的历史成功时延缓存并触发一次 `RefreshDomainAsync`。
 
 #### 缓存策略
 
@@ -244,8 +247,8 @@ DomainResolveHostedService（每 60 秒）
 |----|------|
 | `HttpClient` | 面向调用方的 HTTP 客户端，防循环转发，标记 User-Agent |
 | `HttpClientFactory` | 按域名+配置创建和缓存 Handler，自动过期管理 |
-| `HttpClientHandler` | 核心：DNS 解析 → 原始 TCP 连接 → TLS 握手 (可欺骗 SNI) → 证书验证；连接成功后用 `RequestWatchdogStream` 包装数据流并上报失败候选 |
-| `RequestWatchdogStream` | 请求阶段看门狗：首字节 10s、读取空闲 12s、10s 窗口吞吐低于 4KB、写入单次 20s 即中断连接并调用 `IDomainResolver.ReportFailure(endPoint, address)`，让上层重试切换下一候选 |
+| `HttpClientHandler` | 核心：DNS 解析 → 原始 TCP 连接 → TLS 握手 (可欺骗 SNI) → 证书验证；连接成功后用 `RequestWatchdogStream` 包装数据流并上报候选成败；出站连接池 60s 寿命 / 30s 空闲回收 / 允许按需多条 HTTP/2 连接 / 活动请求 25s 保活心跳 |
+| `RequestWatchdogStream` | 请求阶段看门狗：首字节 10s、读取空闲 15s、20s 窗口吞吐低于 2KB、写入单次 20s 即中断连接并调用 `IDomainResolver.ReportFailure(endPoint, address)`，由 `DomainResolver` 触发该域名的定向恢复探测，同时让上层重试切换下一候选 |
 | `LifetimeHttpHandler` | 带定时器的自销毁 DelegatingHandler |
 | `LifetimeHttpHandlerCleaner` | 通过 WeakReference 跟踪，仅在无引用时 Dispose 底层 Handler |
 | `LifeTimeKey` | 缓存键 (domain + DomainConfig) |
@@ -267,7 +270,7 @@ HttpClient.SendAsync()
         → 创建 Socket → NetworkStream
         → 如果 HTTPS: SslStream.AuthenticateAsClient(targetHost=伪造SNI)
         → 自定义证书验证 (支持通配符匹配 + 名称不匹配忽略)
-        → RequestWatchdogStream 包装 (首字节10s / 读空闲12s / 10s窗口吞吐4KB / 写入20s，超时上报该域名候选失败)
+        → RequestWatchdogStream 包装 (首字节10s / 读空闲15s / 20s窗口吞吐2KB / 写入20s，超时上报该域名候选失败并作废其旧测速记录、触发该域名定向恢复)
 ```
 
 请求阶段超时或连接失败后，`HttpReverseProxyMiddleware` 对 GET/HEAD/OPTIONS 安全方法自动重试最多 2 次（共 3 次尝试），重试时 `DomainResolver.ResolveAsync` 已排除失败候选，从而切换到下一个候选 IP。

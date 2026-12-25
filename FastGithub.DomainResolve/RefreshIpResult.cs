@@ -21,6 +21,11 @@ namespace FastGithub.DomainResolve
         public bool TimedOut { get; set; }
 
         /// <summary>
+        /// 本次刷新是否未执行（例如后台测速未在让出窗口内释放刷新锁），未执行时不消耗自动刷新冷却
+        /// </summary>
+        public bool Skipped { get; set; }
+
+        /// <summary>
         /// 刷新过程中的异常信息，无异常时为null
         /// </summary>
         public string? Error { get; set; }

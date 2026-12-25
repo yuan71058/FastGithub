@@ -22,7 +22,7 @@ namespace FastGithub.DomainResolve
     sealed class IPAddressService
     {
         private record DomainAddress(string Domain, IPAddress Address);
-        private record AddressProbeKey(string Host, IPEndPoint EndPoint);
+        private record AddressProbeKey(string Host, IPAddress Address);
         private record FailedAddressKey(string Host, IPAddress Address);
         private record BadEdgeKey(string Host, IPAddress Address);
 
@@ -67,6 +67,12 @@ namespace FastGithub.DomainResolve
         /// </summary>
         private readonly SemaphoreSlim probeSemaphore = new SemaphoreSlim(16, 16);
 
+        /// <summary>
+        /// 单域名定向恢复探测的独立并发槽：恢复探测不能被后台整轮测速占满并发槽而饿死：
+        /// 用户请求正在失败时，需要它几秒内给出结果
+        /// </summary>
+        private readonly SemaphoreSlim recoverProbeSemaphore = new SemaphoreSlim(12, 12);
+
         private readonly DnsClient dnsClient;
 
         /// <summary>
@@ -105,6 +111,24 @@ namespace FastGithub.DomainResolve
         public void ReportFailure(string host, IPAddress address)
         {
             this.failedAddressCache.Set(new FailedAddressKey(host, address), default(object), this.failedExpiration);
+
+            // 请求阶段已真实确认该IP连不上，作废它历史成功探测的时延记录：
+            // 否则后台周期测速（每60秒一次）会凭5分钟内的旧成功记录把它重新排回候选首位，
+            // 刚定向恢复好的候选顺序又被覆盖，请求继续踩在坏IP上
+            this.addressElapsedCache.Remove(new AddressProbeKey(host, address));
+        }
+
+        /// <summary>
+        /// 清除某个域名下指定IP的请求失败标记（恢复探测已验证可用后调用，让IP可以重新参与候选）
+        /// </summary>
+        /// <param name="host">域名</param>
+        /// <param name="addresses">恢复探测验证可用的IP</param>
+        public void ClearFailures(string host, IEnumerable<IPAddress> addresses)
+        {
+            foreach (var address in addresses)
+            {
+                this.failedAddressCache.Remove(new FailedAddressKey(host, address));
+            }
         }
 
         /// <summary>
@@ -156,18 +180,19 @@ namespace FastGithub.DomainResolve
         /// <param name="dnsEndPoint"></param>
         /// <param name="oldAddresses"></param>
         /// <param name="cancellationToken"></param>
+        /// <param name="recover">是否为请求失败后的定向恢复探测：忽略短期失败标记并强制重新探测被缓存为不可用的候选</param>
         /// <returns></returns>
-        public async Task<IPAddress[]> GetAddressesAsync(DnsEndPoint dnsEndPoint, IEnumerable<IPAddress> oldAddresses, CancellationToken cancellationToken)
+        public async Task<IPAddress[]> GetAddressesAsync(DnsEndPoint dnsEndPoint, IEnumerable<IPAddress> oldAddresses, CancellationToken cancellationToken, bool recover = false)
         {
             // 优先使用在线hosts源提供的IP，避免DNS结果被污染
-            var addresses = await this.GetAddressesCoreAsync(dnsEndPoint, oldAddresses, hostsOnly: true, cancellationToken);
+            var addresses = await this.GetAddressesCoreAsync(dnsEndPoint, oldAddresses, hostsOnly: true, cancellationToken, recover);
             if (addresses.Length > 0)
             {
                 return addresses;
             }
 
             // hosts源未提供可用IP时，才回退到DNS查询
-            return await this.GetAddressesCoreAsync(dnsEndPoint, oldAddresses, hostsOnly: false, cancellationToken);
+            return await this.GetAddressesCoreAsync(dnsEndPoint, oldAddresses, hostsOnly: false, cancellationToken, recover);
         }
 
         /// <summary>
@@ -176,14 +201,15 @@ namespace FastGithub.DomainResolve
         /// <param name="dnsEndPoint"></param>
         /// <param name="oldAddresses"></param>
         /// <param name="hostsOnly">是否只使用在线hosts源提供的IP</param>
+        /// <param name="recover">是否为请求失败后的定向恢复探测</param>
         /// <param name="cancellationToken"></param>
         /// <returns></returns>
-        private async Task<IPAddress[]> GetAddressesCoreAsync(DnsEndPoint dnsEndPoint, IEnumerable<IPAddress> oldAddresses, bool hostsOnly, CancellationToken cancellationToken)
+        private async Task<IPAddress[]> GetAddressesCoreAsync(DnsEndPoint dnsEndPoint, IEnumerable<IPAddress> oldAddresses, bool hostsOnly, CancellationToken cancellationToken, bool recover)
         {
             var host = dnsEndPoint.Host;
             var ipEndPoints = new HashSet<IPEndPoint>();
 
-            // 历史未过期的IP节点
+            // 历史未过期的IP节点。恢复探测时旧的候选快照本身就是待验证对象，不再要求域名缓存仍在有效期内
             foreach (var address in oldAddresses)
             {
                 if (IsAddressAllowed(host, address) == false)
@@ -192,7 +218,7 @@ namespace FastGithub.DomainResolve
                 }
 
                 var domainAddress = new DomainAddress(host, address);
-                if (this.domainAddressCache.TryGetValue(domainAddress, out _))
+                if (recover == true || this.domainAddressCache.TryGetValue(domainAddress, out _))
                 {
                     ipEndPoints.Add(new IPEndPoint(address, dnsEndPoint.Port));
                 }
@@ -216,10 +242,21 @@ namespace FastGithub.DomainResolve
                 return Array.Empty<IPAddress>();
             }
 
-            // 假边缘与请求失败候选不进入本轮探测；全部被拉黑时返回空，让上层回退其它解析路径
+            // 假边缘与请求失败候选不进入本轮探测；
+            // 恢复探测忽略短期失败标记，由本轮真实探测结果决定去留
             var candidates = ipEndPoints
-                .Where(item => this.IsBadEdge(host, item.Address) == false && this.IsFailed(host, item.Address) == false)
+                .Where(item => this.IsBadEdge(host, item.Address) == false &&
+                    (recover == true || this.IsFailed(host, item.Address) == false))
                 .ToArray();
+
+            // 所有候选都被请求阶段标记失败时，不能直接返回空：
+            // 失败标记只有30秒，等待期间请求只能空转失败；这里放开标记交给探测和实际请求重新验证
+            if (candidates.Length == 0 && recover == false)
+            {
+                candidates = ipEndPoints
+                    .Where(item => this.IsBadEdge(host, item.Address) == false)
+                    .ToArray();
+            }
 
             if (candidates.Length == 0)
             {
@@ -227,7 +264,7 @@ namespace FastGithub.DomainResolve
             }
 
             var probeEndPoints = PickSpread(candidates, MAX_PROBE_CANDIDATES);
-            var addressElapsedTasks = probeEndPoints.Select(item => this.GetAddressElapsedAsync(item, dnsEndPoint, cancellationToken));
+            var addressElapsedTasks = probeEndPoints.Select(item => this.GetAddressElapsedAsync(item, dnsEndPoint, cancellationToken, recover));
             var addressElapseds = await Task.WhenAll(addressElapsedTasks);
 
             var usableAddresses = addressElapseds
@@ -239,9 +276,12 @@ namespace FastGithub.DomainResolve
             // 全部探测失败时退回未被拉黑的候选集合，而不是返回空：
             // 网络抖动会让探测在短时间内把所有IP都判为不可用，但实际请求可能仍然成功。
             // 退回后由实际请求去验证，失败的IP会被ReportFailure拉黑，不会长期占用候选。
+            // 恢复探测全部失败说明网络仍不可用，此时返回空，避免把失败候选误标为已验证而清掉失败标记。
             if (usableAddresses.Length == 0)
             {
-                return candidates.Select(item => item.Address).ToArray();
+                return recover == true
+                    ? Array.Empty<IPAddress>()
+                    : candidates.Select(item => item.Address).ToArray();
             }
 
             return usableAddresses;
@@ -343,24 +383,31 @@ namespace FastGithub.DomainResolve
         /// <param name="endPoint">IP节点</param>
         /// <param name="dnsEndPoint">域名节点，用于TLS握手的SNI</param>
         /// <param name="cancellationToken"></param>
+        /// <param name="recover">是否为恢复探测：忽略失败标记与已缓存的不可用结果，强制重新验证</param>
         /// <returns></returns>
-        private async Task<AddressElapsed> GetAddressElapsedAsync(IPEndPoint endPoint, DnsEndPoint dnsEndPoint, CancellationToken cancellationToken)
+        private async Task<AddressElapsed> GetAddressElapsedAsync(IPEndPoint endPoint, DnsEndPoint dnsEndPoint, CancellationToken cancellationToken, bool recover = false)
         {
             var host = dnsEndPoint.Host;
 
-            // 请求阶段失败或已判定假边缘的IP，短期内直接视为不可用
-            if (this.IsFailed(host, endPoint.Address) || this.IsBadEdge(host, endPoint.Address))
+            // 请求阶段失败或已判定假边缘的IP，短期内直接视为不可用；
+            // 恢复探测忽略失败标记，避免失败标记未过期时永远验证不到已恢复的IP
+            if (this.IsBadEdge(host, endPoint.Address) || (recover == false && this.IsFailed(host, endPoint.Address)))
             {
                 return new AddressElapsed(endPoint.Address, TimeSpan.MaxValue);
             }
 
-            var cacheKey = new AddressProbeKey(host, endPoint);
+            var cacheKey = new AddressProbeKey(host, endPoint.Address);
             if (this.addressElapsedCache.TryGetValue<AddressElapsed>(cacheKey, out var addressElapsed))
             {
-                return addressElapsed;
+                // 恢复探测不信任缓存的不可用结果，强制重新握手验证
+                if (recover == false || addressElapsed.Elapsed < TimeSpan.MaxValue)
+                {
+                    return addressElapsed;
+                }
             }
 
-            await this.probeSemaphore.WaitAsync(cancellationToken);
+            var probeSemaphore = recover == true ? this.recoverProbeSemaphore : this.probeSemaphore;
+            await probeSemaphore.WaitAsync(cancellationToken);
             try
             {
                 var stopWatch = Stopwatch.StartNew();
@@ -411,7 +458,7 @@ namespace FastGithub.DomainResolve
             }
             finally
             {
-                this.probeSemaphore.Release();
+                probeSemaphore.Release();
             }
         }
 

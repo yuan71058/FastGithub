@@ -121,7 +121,20 @@ namespace FastGithub.Http
                 UseCookies = false,
                 AllowAutoRedirect = false,
                 AutomaticDecompression = DecompressionMethods.None,
-                ConnectCallback = this.ConnectCallback
+                ConnectCallback = this.ConnectCallback,
+
+                // 连接池卫生：网络抖动/切换 Wi-Fi 后，旧的半开连接会一直留在池里，
+                // 后续请求复用它们时直接 IOException，表现为“偶发不稳定”。
+                // 给池中连接设置有限寿命并定时回收空闲连接，让坏连接尽快出池。
+                PooledConnectionLifetime = TimeSpan.FromSeconds(60d),
+                PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30d),
+
+                // HTTP/2 多路复用：单条连接卡死会让同一域名的所有并发请求一起失败；
+                // 允许按需开多条 h2 连接，并用心跳尽早发现已经断掉的连接
+                EnableMultipleHttp2Connections = true,
+                KeepAlivePingDelay = TimeSpan.FromSeconds(25d),
+                KeepAlivePingTimeout = TimeSpan.FromSeconds(10d),
+                KeepAlivePingPolicy = HttpKeepAlivePingPolicy.WithActiveRequests,
             };
         }
 
@@ -180,7 +193,9 @@ namespace FastGithub.Http
                 innerExceptions.Add(new TimeoutException($"连接候选IP的总预算{this.connectTotalTimeout.TotalSeconds}秒已用完"));
             }
 
-            // 找不到任何可成功连接的IP时，自动触发IP更新，便于下次请求恢复
+            // 找不到任何可成功连接的IP时：先对当前域名做一次定向快速恢复（几秒内换到可用入口），
+// 再按冷却策略触发整轮自动刷新，便于后续请求自动恢复
+            _ = this.domainResolver.RefreshDomainAsync(context.DnsEndPoint);
             _ = this.RefreshIpAsync();
             throw new AggregateException("找不到任何可成功连接的IP，已自动触发IP更新，请稍后重试", innerExceptions);
         }
@@ -328,8 +343,15 @@ namespace FastGithub.Http
                 {
                     return;
                 }
-                Interlocked.Exchange(ref lastAutoRefreshTicks, now);
-                await this.domainResolver.RefreshAsync(CancellationToken.None);
+
+                var result = await this.domainResolver.RefreshAsync(CancellationToken.None);
+                if (result.Skipped == true)
+                {
+                    // 刷新实际未执行时不消耗冷却：否则下一次失败还会被冷却挡住，只能等用户手动点更新IP
+                    return;
+                }
+
+                Interlocked.Exchange(ref lastAutoRefreshTicks, Environment.TickCount64);
             }
             catch (Exception)
             {

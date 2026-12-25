@@ -23,7 +23,7 @@ namespace FastGithub.HttpServer.TcpMiddlewares
     {
         private readonly FastGithubConfig fastGithubConfig;
         private readonly IDomainResolver domainResolver;
-        private readonly TimeSpan connectTimeout = TimeSpan.FromSeconds(10d);
+        private readonly TimeSpan connectTimeout = TimeSpan.FromSeconds(4d);
 
         /// <summary>
         /// 隧道中间件
@@ -78,7 +78,9 @@ namespace FastGithub.HttpServer.TcpMiddlewares
         /// <exception cref="AggregateException"></exception>
         private async Task<Stream> CreateConnectionAsync(HostString host, CancellationToken cancellationToken)
         {
+            const int HTTPS_PORT = 443;
             var innerExceptions = new List<Exception>();
+            var dnsEndPoint = new DnsEndPoint(host.Host, host.Port ?? HTTPS_PORT);
             await foreach (var endPoint in this.GetUpstreamEndPointsAsync(host, cancellationToken))
             {
                 var socket = new Socket(SocketType.Stream, ProtocolType.Tcp);
@@ -87,12 +89,21 @@ namespace FastGithub.HttpServer.TcpMiddlewares
                     using var timeoutTokenSource = new CancellationTokenSource(this.connectTimeout);
                     using var linkedTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutTokenSource.Token);
                     await socket.ConnectAsync(endPoint, linkedTokenSource.Token);
+                    if (endPoint is IPEndPoint ipEndPoint)
+                    {
+                        this.domainResolver.ReportSuccess(dnsEndPoint, ipEndPoint.Address);
+                    }
                     return new NetworkStream(socket, ownsSocket: true);
                 }
                 catch (Exception ex)
                 {
                     socket.Dispose();
                     cancellationToken.ThrowIfCancellationRequested();
+                    if (endPoint is IPEndPoint ipEndPoint)
+                    {
+                        // 上报失败并触发域名定向恢复探测，下一个隧道连接自动换可用入口
+                        this.domainResolver.ReportFailure(dnsEndPoint, ipEndPoint.Address);
+                    }
                     innerExceptions.Add(ex);
                 }
             }

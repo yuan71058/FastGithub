@@ -46,6 +46,14 @@ namespace FastGithub.DomainResolve
         void ReportFailure(IPAddress address);
 
         /// <summary>
+        /// 刷新单个域名的候选IP（请求阶段连接失败后的定向快速恢复，带短冷却）
+        /// </summary>
+        /// <param name="endPoint">域名节点</param>
+        /// <param name="cancellationToken"></param>
+        /// <returns>是否完成了一次恢复探测并更新了候选列表</returns>
+        Task<bool> RefreshDomainAsync(DnsEndPoint endPoint, CancellationToken cancellationToken = default);
+
+        /// <summary>
         /// 上报某个域名请求阶段连接/读超时的IP，只影响该域名的候选池
         /// </summary>
         /// <param name="endPoint">域名节点</param>

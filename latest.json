@@ -1,47 +1,47 @@
 {
   "app": "fastgithub",
-  "version": "2.7.1",
+  "version": "2.7.2",
   "channel": "stable",
-  "tag": "v2.7.1",
+  "tag": "v2.7.2",
   "repo": "yuan71058/FastGithub",
-  "published_at": "2026-12-22T13:00:43Z",
-  "notes": "FastGithub v2.7.1 自动升级版（累计包含 v2.7 全部更新）",
+  "published_at": "2026-12-25T10:07:25Z",
+  "notes": "FastGithub v2.7.2 连接稳定性修复版：自动刷新抢占后台测速并延长到95秒、单域名失败秒级定向恢复、失败IP旧测速缓存作废、看门狗区分限速与卡死、连接池卫生与隧道链路修复",
   "allowDowngrade": false,
   "assets": [
     {
       "name": "fastgithub_win-x64.zip",
       "platform": "win-x64",
-      "size": 18246390,
-      "sha256": "2A933C128255ECF80CB0CF5F1E9CCC42501BB7A04E8F128B9C95924E4892E472",
-      "url": "https://github.com/yuan71058/FastGithub/releases/download/v2.7.1/fastgithub_win-x64.zip"
+      "size": 18250906,
+      "sha256": "8B42C44E790DCCF8577C37234D843DB3AFDC443FFEDF3130BA1D4ED41E7348D9",
+      "url": "https://github.com/yuan71058/FastGithub/releases/download/v2.7.2/fastgithub_win-x64.zip"
     },
     {
       "name": "fastgithub_linux-x64.zip",
       "platform": "linux-x64",
-      "size": 17572642,
-      "sha256": "47A571238A60F2F3DD7B8F5B8A6D46AA6AEB1B176AD56E0B675F626E05F4A344",
-      "url": "https://github.com/yuan71058/FastGithub/releases/download/v2.7.1/fastgithub_linux-x64.zip"
+      "size": 17577088,
+      "sha256": "F37E1A4336F23EFE3D055C5406D0C696AC22870115688B0AE9DAC0628F46AC05",
+      "url": "https://github.com/yuan71058/FastGithub/releases/download/v2.7.2/fastgithub_linux-x64.zip"
     },
     {
       "name": "fastgithub_linux-arm64.zip",
       "platform": "linux-arm64",
-      "size": 16810690,
-      "sha256": "5351CAC2FC621026181F645EA4036750FD72B3DDDBF7C22F8140834108855789",
-      "url": "https://github.com/yuan71058/FastGithub/releases/download/v2.7.1/fastgithub_linux-arm64.zip"
+      "size": 16814561,
+      "sha256": "CED514BD60662A63C67E86B94734FFB416C9A503AA783EA954195A4493BBC9D1",
+      "url": "https://github.com/yuan71058/FastGithub/releases/download/v2.7.2/fastgithub_linux-arm64.zip"
     },
     {
       "name": "fastgithub_osx-x64.zip",
       "platform": "mac-x64",
-      "size": 17592182,
-      "sha256": "BBB8C465AC46D1F4A3176223E27617B32F06C7022DD00E3C0332FA06435F671F",
-      "url": "https://github.com/yuan71058/FastGithub/releases/download/v2.7.1/fastgithub_osx-x64.zip"
+      "size": 17596259,
+      "sha256": "3F79FCAA50397A73C6E52F2AD448C022DCD61D8D1A2AB39890CB0558B2DDB95D",
+      "url": "https://github.com/yuan71058/FastGithub/releases/download/v2.7.2/fastgithub_osx-x64.zip"
     },
     {
       "name": "fastgithub_osx-arm64.zip",
       "platform": "mac-arm64",
-      "size": 16927224,
-      "sha256": "89F2A63FD20EC17055C79C038D0326FD07C9681B7E783923E9404F87FCEA1F44",
-      "url": "https://github.com/yuan71058/FastGithub/releases/download/v2.7.1/fastgithub_osx-arm64.zip"
+      "size": 16931213,
+      "sha256": "90CB4C39355014139A5B9FDE7674026C14C3878E7862CD9FA8DEADA52CFBC0BD",
+      "url": "https://github.com/yuan71058/FastGithub/releases/download/v2.7.2/fastgithub_osx-arm64.zip"
     }
   ]
 }

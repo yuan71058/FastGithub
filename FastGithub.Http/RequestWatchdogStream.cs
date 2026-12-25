@@ -8,9 +8,10 @@ using System.Threading.Tasks;
 namespace FastGithub.Http
 {
     /// <summary>
-    /// 请求阶段看门狗流：约束首字节与吞吐超时
-    /// 响应迟迟不来或连接只滴速时主动中断当前连接并上报该候选失败，
-    /// 上层重试时会自动切换到下一个候选IP
+    /// 请求阶段看门狗流：约束首字节与卡死超时
+    /// 响应迟迟不来或连接完全卡住时主动中断当前连接并上报该候选失败，
+    /// 上层重试时会自动切换到下一个候选IP；
+    /// 响应开始后放宽空闲与吞吐判据，避免把限速但能完成的大文件下载掐断
     /// </summary>
     sealed class RequestWatchdogStream : Stream
     {
@@ -22,14 +23,23 @@ namespace FastGithub.Http
         /// <summary>发出请求到收到首字节的最大等待</summary>
         private static readonly TimeSpan firstByteTimeout = TimeSpan.FromSeconds(10d);
 
-        /// <summary>收到首字节后，两次读之间允许的最大空闲</summary>
-        private static readonly TimeSpan readIdleTimeout = TimeSpan.FromSeconds(12d);
+        /// <summary>
+        /// 收到首字节后，两次读之间允许的最大空闲。
+        /// 响应开始后（尤其是 Release 附件、大文件下载）CDN 偶尔会有十几秒的停顿，
+        /// 之前的12秒会把本来能完成的下载直接中断，并把该入口IP误判为失败；
+        /// 放宽到15秒：既能容忍短暂停顿，又不会让真正卡死的连接拖到30秒才切换
+        /// </summary>
+        private static readonly TimeSpan readIdleTimeout = TimeSpan.FromSeconds(15d);
 
         /// <summary>吞吐统计窗口</summary>
-        private static readonly TimeSpan throughputWindow = TimeSpan.FromSeconds(10d);
+        private static readonly TimeSpan throughputWindow = TimeSpan.FromSeconds(20d);
 
-        /// <summary>窗口内至少应收到的字节数（约400B/s），低于此值视为慢连接</summary>
-        private const int minBytesPerWindow = 4 * 1024;
+        /// <summary>
+        /// 窗口内至少应收到的字节数（约100B/s），低于此值视为“滴速”的假连接。
+        /// 之前的4KB/10秒（约400B/s）会把被限速但仍在下载的Release附件线路误杀，
+        /// 这里只用来识别几乎不动的连接，不能把限速但仍可下载的线路误杀
+        /// </summary>
+        private const int minBytesPerWindow = 2048;
 
         /// <summary>上传写入单次等待上限</summary>
         private static readonly TimeSpan writeTimeout = TimeSpan.FromSeconds(20d);
