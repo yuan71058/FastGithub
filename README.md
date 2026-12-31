@@ -1,6 +1,6 @@
 # FastGithub
 
-![Version](https://img.shields.io/badge/version-2.7.2-blue)
+![Version](https://img.shields.io/badge/version-2.7.3-blue)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-informational)
 ![Framework](https://img.shields.io/badge/.NET-7.0-512BD4)
 ![UI](https://img.shields.io/badge/UI-WPF%20(net45)-9E9E9E)
@@ -593,6 +593,17 @@ powershell -ExecutionPolicy Bypass -File .\tools\Update-FastGithubIp.ps1 -Root E
 ---
 
 ## 更新日志
+
+### v2.7.3 (2026-12-31)
+
+**仓库页刷新修复版**：针对打开 GitHub 仓库首页时侧栏 Releases / Sponsor this project / Packages / Contributors / Languages 以及文件列表提交信息一直显示骨架屏、刷新不出来的问题，修复静态资源被中途截断导致页面脚本无法水合的问题，并按请求阶段实测吞吐选择入口 IP。
+
+修复：
+
+- **静态资源完整缓冲后再转发（`HttpClientHandler`）**：仓库首页是 React 流式页面，HTML 正常返回后侧栏/文件提交信息等延迟请求（`/_sidebar`、`/tree-commit-info`、`/_sidebar/sponsors`、`/recently-touched-branches` 等）只在浏览器端 JS 水合后才发起；首页 JS 来自 `github.githubassets.com`。旧实现流式转发时响应头先发，看门狗 15 秒空闲超时会中断连接，浏览器收到被截断的 200 JS（实测 461197 字节只下到 113816 就 reset），页面脚本失败不水合，骨架一直存在。现在对 `HostFamilies.Assets`（githubassets）的 GET、200、Content-Length 1..8MB 响应在发出响应前完整读入内存（`ReadFullContentAsync`，短读抛 `IOException`），替换为 `ByteArrayContent` 并保留原响应头再交给 YARP；中途超时/截断在发出响应前捕获，最多重试 3 次，每次失败已上报失败，下次连接换候选 IP。重试克隆请求（`CloneRequest`）时复制 `request.Options`（含 `RequestContext`），避免报「请先调用 SetRequestContext」
+- **按真实吞吐排序候选 IP（`DomainResolver` / `IDomainResolver`）**：新增 `ReportThroughput(DnsEndPoint, IPAddress, long bytes, TimeSpan elapsed)`，按 `(endPoint, IP)` 记录请求阶段实测吞吐（10 分钟过期）；`ResolveAsync` 把有采样 IP 按吞吐降序排前、无采样保持原序在后，避免握手快但吞吐极低（2~30KB/s）的 Fastly 边缘 IP 被时延排序反复选中；`ReportFailure` 时移除该 IP 的吞吐采样
+- **看门狗上报真实吞吐（`RequestWatchdogStream`）**：连接 Dispose 时按累计字节/耗时上报吞吐（累计 ≥64KB 且非失败连接才上报）
+- **版本号**：2.7.2 → **2.7.3**
 
 ### v2.7.2 (2026-12-25)
 

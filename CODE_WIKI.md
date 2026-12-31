@@ -173,7 +173,7 @@ Program.Main()
 | `DnsClient` | DNS 查询客户端：优先本地 dnscrypt-proxy（1.5s 限时），无结果再并行查 FallbackDns（2.5s 限时）；DNS 结果只取 IPv4；同一 DNS 连续 3 次失败熔断 5 分钟。种子候选按 `HostFamilies` 分池：主站/API用固定种子与 `GitHubMetaService` 官方段；`*.githubusercontent.com` / `*.githubassets.com` / `*.github.io` 附加各自 Fastly 边缘 IP（185.199.108~111.x）；raw/用户内容与 Pages 族在 IPv6 路由可用时追加 `2606:50c0:8000~8003::154/153`；`uploads.github.com` 独立种子为 20.205.243.161 / 140.82.112.14 / 140.82.113.14；`codeload.github.com` 不走第三方 hosts 源，只用 DNS 与已验证边缘种子 20.205.243.165 / 20.6.7.16 / 57.155.223.241 / 20.247.166.65 |
 | `HostFamilies` / `Ipv6Support` | 域名族分类（Web/UserContent/Assets/Pages/Uploads/Other）与 IPv6 路由闸门（UDP 路由探测，5分钟缓存） |
 | `GitHubMetaService` | 每 6 小时直连 `https://api.github.com/meta` 同步官方网段，解析 /32 与 /24~/30 的可用 IPv4 候选，缓存到 `githubmeta.txt`，仅注入主站/API/Pages 族 |
-| `DomainResolver` | 高层域名解析器，带缓存、测速与刷新互斥（同一时刻只跑一轮刷新/测速）；候选合并按域名族过滤 IPv6/假边缘/失败 IP；`ReportFailure(endPoint, address)` 只影响该域名候选池；缓存全部被过滤时回退 DnsClient 重新获取候选 |
+| `DomainResolver` | 高层域名解析器，带缓存、测速与刷新互斥（同一时刻只跑一轮刷新/测速）；候选合并按域名族过滤 IPv6/假边缘/失败 IP；`ReportFailure(endPoint, address)` 只影响该域名候选池；缓存全部被过滤时回退 DnsClient 重新获取候选；按 `(endPoint, IP)` 记录请求阶段实测吞吐（`ReportThroughput`，10 分钟过期），有采样 IP 在 `ResolveAsync` 中按吞吐降序排前、无采样保持原序在后；失败时移除该 IP 吞吐采样 |
 | `HostsService` | 在线 hosts 源（双源并行合并，单源超时 6s，原子替换映射）；仅对显式通配父域名（`github.io`）做向上覆盖（`github.io` 覆盖 `*.github.io`） |
 | `IPAddressService` | 探测：TCP + TLS（共用 4s 超时）后按域名族做 HTTP 响应层校验（Web：`GET /` 2xx/3xx/429 通过；`api.github.com`：`GET /meta` 2xx/429 通过；`codeload.github.com`：`HEAD /octocat/Hello-World/zip/refs/heads/master` 仅 200/429 通过，301/302/404/5xx 判假边缘；Uploads：`POST /` 非301/非5xx 通过；raw/pages 只验TLS）；假边缘拉黑 15 分钟；探测缓存按「域名+IP」隔离；候选超 16 个按 /24（IPv6 /48）网段分散取样；请求失败 IP 按域名拉黑 30s；全局探测并发上限 16（`SemaphoreSlim`） |
 | `PersistenceService` | 将已解析端点持久化到 `dnsendpoints.json`，已验证 IP 持久化到 `ipaddresses.json`（`ipaddresses.version` 为程序集版本加快照格式修订标记 `codeload-probe-1`，旧快照自动失效） |
@@ -247,8 +247,8 @@ DomainResolveHostedService（每 60 秒）
 |----|------|
 | `HttpClient` | 面向调用方的 HTTP 客户端，防循环转发，标记 User-Agent |
 | `HttpClientFactory` | 按域名+配置创建和缓存 Handler，自动过期管理 |
-| `HttpClientHandler` | 核心：DNS 解析 → 原始 TCP 连接 → TLS 握手 (可欺骗 SNI) → 证书验证；连接成功后用 `RequestWatchdogStream` 包装数据流并上报候选成败；出站连接池 60s 寿命 / 30s 空闲回收 / 允许按需多条 HTTP/2 连接 / 活动请求 25s 保活心跳 |
-| `RequestWatchdogStream` | 请求阶段看门狗：首字节 10s、读取空闲 15s、20s 窗口吞吐低于 2KB、写入单次 20s 即中断连接并调用 `IDomainResolver.ReportFailure(endPoint, address)`，由 `DomainResolver` 触发该域名的定向恢复探测，同时让上层重试切换下一候选 |
+| `HttpClientHandler` | 核心：DNS 解析 → 原始 TCP 连接 → TLS 握手 (可欺骗 SNI) → 证书验证；连接成功后用 `RequestWatchdogStream` 包装数据流并上报候选成败；出站连接池 60s 寿命 / 30s 空闲回收 / 允许按需多条 HTTP/2 连接 / 活动请求 25s 保活心跳；对 `HostFamilies.Assets`（githubassets）的 GET、200、Content-Length 1..8MB 响应在发出响应前完整读入内存（`ReadFullContentAsync`，短读抛 IOException）并替换为 `ByteArrayContent` 保留原响应头，中途超时/截断时在发出响应前捕获并最多重试 3 次（`CloneRequest` 克隆请求时复制 `request.Options` 以保留 `RequestContext`），避免流式转发中途被看门狗截断导致页面 JS 不完整无法水合 |
+| `RequestWatchdogStream` | 请求阶段看门狗：首字节 10s、读取空闲 15s、20s 窗口吞吐低于 2KB、写入单次 20s 即中断连接并调用 `IDomainResolver.ReportFailure(endPoint, address)`，由 `DomainResolver` 触发该域名的定向恢复探测，同时让上层重试切换下一候选；连接 Dispose 时按累计字节/耗时向 `IDomainResolver.ReportThroughput` 上报真实吞吐（累计 ≥64KB 且非失败连接才上报） |
 | `LifetimeHttpHandler` | 带定时器的自销毁 DelegatingHandler |
 | `LifetimeHttpHandlerCleaner` | 通过 WeakReference 跟踪，仅在无引用时 Dispose 底层 Handler |
 | `LifeTimeKey` | 缓存键 (domain + DomainConfig) |
