@@ -61,6 +61,16 @@ namespace FastGithub.Http
         /// </summary>
         private static readonly TimeSpan autoRefreshCooldown = TimeSpan.FromSeconds(90d);
 
+        /// <summary>
+        /// 静态资源响应体的完整缓冲上限：超过此大小不做缓冲，仍按流式转发
+        /// </summary>
+        private const long maxBufferedAssetLength = 8L * 1024 * 1024;
+
+        /// <summary>
+        /// 静态资源完整缓冲的最大尝试次数：每次失败都已上报该入口IP，下一次连接会自动换候选IP
+        /// </summary>
+        private const int maxAssetAttempts = 3;
+
         private static int refreshingToken = 0;
         private static long lastAutoRefreshTicks = long.MinValue;
 
@@ -99,13 +109,142 @@ namespace FastGithub.Http
             request.Headers.Host = uri.Host;
             request.RequestUri = new UriBuilder(uri) { Scheme = Uri.UriSchemeHttp }.Uri;
 
+            // 静态资源只有完整到达浏览器才能被解析（被截断的JS会让整个页面脚本失效、永不水合）；
+            // 流式转发时看门狗中途超时只能掐断连接，浏览器拿到的是残缺的200响应。这里对静态资源
+            // 先完整读入内存再交给转发层，中途失败可在发响应前换候选IP重试
+            var canBuffer = request.Method == HttpMethod.Get &&
+                HostFamilies.Get(uri.Host) == GithubHostFamily.Assets;
+
             if (this.domainConfig.Timeout != null)
             {
                 using var timeoutTokenSource = new CancellationTokenSource(this.domainConfig.Timeout.Value);
                 using var linkedTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutTokenSource.Token);
-                return await base.SendAsync(request, linkedTokenSource.Token);
+                return await this.SendCoreAsync(request, canBuffer, linkedTokenSource.Token);
             }
-            return await base.SendAsync(request, cancellationToken);
+            return await this.SendCoreAsync(request, canBuffer, cancellationToken);
+        }
+
+        /// <summary>
+        /// 发送请求；静态资源完整缓冲失败时换候选IP重试
+        /// </summary>
+        /// <param name="request"></param>
+        /// <param name="canBuffer"></param>
+        /// <param name="cancellationToken"></param>
+        /// <returns></returns>
+        private async Task<HttpResponseMessage> SendCoreAsync(HttpRequestMessage request, bool canBuffer, CancellationToken cancellationToken)
+        {
+            if (canBuffer == false)
+            {
+                return await base.SendAsync(request, cancellationToken);
+            }
+
+            for (var attempt = 1; ; attempt++)
+            {
+                // 每次尝试都用克隆的请求（静态资源为GET，无请求体）：被看门狗中断的请求不能保证可以重复发送
+                var attemptRequest = CloneRequest(request);
+                var response = await base.SendAsync(attemptRequest, cancellationToken);
+
+                var contentLength = response.Content?.Headers.ContentLength;
+                if (response.StatusCode != HttpStatusCode.OK ||
+                    contentLength == null || contentLength <= 0 || contentLength > maxBufferedAssetLength)
+                {
+                    return response;
+                }
+
+                try
+                {
+                    var buffer = await ReadFullContentAsync(response.Content!, checked((int)contentLength.Value), cancellationToken);
+                    return ReplaceContent(response, buffer);
+                }
+                catch (Exception ex) when (IsRetryable(ex, cancellationToken))
+                {
+                    response.Dispose();
+                    if (attempt >= maxAssetAttempts)
+                    {
+                        throw;
+                    }
+                    await Task.Delay(RetryRoundDelay, cancellationToken);
+                }
+            }
+        }
+
+        /// <summary>
+        /// 克隆请求
+        /// </summary>
+        /// <param name="request"></param>
+        /// <returns></returns>
+        private static HttpRequestMessage CloneRequest(HttpRequestMessage request)
+        {
+            var clone = new HttpRequestMessage(request.Method, request.RequestUri)
+            {
+                Version = request.Version,
+                VersionPolicy = request.VersionPolicy,
+            };
+            foreach (var header in request.Headers)
+            {
+                clone.Headers.TryAddWithoutValidation(header.Key, header.Value);
+            }
+            // Options里带着连接需要的RequestContext（协议与TLS SNI），缺了会导致连接直接失败
+            foreach (var option in request.Options)
+            {
+                clone.Options.Set(new HttpRequestOptionsKey<object?>(option.Key), option.Value);
+            }
+            return clone;
+        }
+
+        /// <summary>
+        /// 把响应体完整读入内存；提前断开或看门狗超时都会抛出可重试的异常
+        /// </summary>
+        /// <param name="content"></param>
+        /// <param name="contentLength"></param>
+        /// <param name="cancellationToken"></param>
+        /// <returns></returns>
+        private static async Task<byte[]> ReadFullContentAsync(HttpContent content, int contentLength, CancellationToken cancellationToken)
+        {
+            var buffer = new byte[contentLength];
+            var readTotal = 0;
+            await using var stream = await content.ReadAsStreamAsync(cancellationToken);
+            while (readTotal < contentLength)
+            {
+                var read = await stream.ReadAsync(buffer.AsMemory(readTotal, contentLength - readTotal), cancellationToken);
+                if (read <= 0)
+                {
+                    throw new IOException($"静态资源响应体不完整：{readTotal}/{contentLength}");
+                }
+                readTotal += read;
+            }
+            return buffer;
+        }
+
+        /// <summary>
+        /// 用完整缓冲的内容替换响应体，保留原响应头
+        /// </summary>
+        /// <param name="response"></param>
+        /// <param name="buffer"></param>
+        /// <returns></returns>
+        private static HttpResponseMessage ReplaceContent(HttpResponseMessage response, byte[] buffer)
+        {
+            var oldContent = response.Content!;
+            var newContent = new ByteArrayContent(buffer);
+            foreach (var header in oldContent.Headers)
+            {
+                newContent.Headers.TryAddWithoutValidation(header.Key, header.Value);
+            }
+            response.Content = newContent;
+            oldContent.Dispose();
+            return response;
+        }
+
+        /// <summary>
+        /// 是否为可换入口重试的异常（不包括调用方取消）
+        /// </summary>
+        /// <param name="ex"></param>
+        /// <param name="cancellationToken"></param>
+        /// <returns></returns>
+        private static bool IsRetryable(Exception ex, CancellationToken cancellationToken)
+        {
+            return cancellationToken.IsCancellationRequested == false &&
+                (ex is IOException || ex is HttpRequestException);
         }
 
         /// <summary>

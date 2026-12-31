@@ -41,6 +41,18 @@ namespace FastGithub.DomainResolve
         /// </summary>
         private static readonly TimeSpan domainRefreshTimeout = TimeSpan.FromSeconds(18d);
 
+        /// <summary>
+        /// 入口IP吞吐采样的有效期：网络状况会变，过期采样不再参与排序
+        /// </summary>
+        private static readonly TimeSpan throughputSampleExpiration = TimeSpan.FromMinutes(10d);
+
+        private record ThroughputSample(double BytesPerSecond, long Ticks);
+
+        /// <summary>
+        /// 按域名记录入口IP最近一次真实下载吞吐（bytes/s），用于候选排序时优先吞吐高的入口
+        /// </summary>
+        private readonly ConcurrentDictionary<DnsEndPoint, ConcurrentDictionary<IPAddress, ThroughputSample>> throughputSamples = new();
+
         private readonly DnsClient dnsClient;
         private readonly PersistenceService persistence;
         private readonly IPAddressService addressService;
@@ -126,7 +138,7 @@ namespace FastGithub.DomainResolve
             if (this.dnsEndPointAddress.TryGetValue(endPoint, out var addresses) && addresses.Length > 0)
             {
                 cachedAddresses = addresses;
-                foreach (var address in addresses)
+                foreach (var address in this.OrderByThroughput(endPoint, addresses))
                 {
                     if (this.addressService.IsBadEdge(endPoint.Host, address) == false &&
                         this.addressService.IsFailed(endPoint.Host, address) == false)
@@ -502,6 +514,11 @@ namespace FastGithub.DomainResolve
         {
             this.addressService.ReportFailure(endPoint.Host, address);
 
+            if (this.throughputSamples.TryGetValue(endPoint, out var samples) == true)
+            {
+                samples.TryRemove(address, out _);
+            }
+
             if (this.dnsEndPointAddress.TryGetValue(endPoint, out var addresses) == true && addresses.Contains(address))
             {
                 this.dnsEndPointAddress[endPoint] = addresses
@@ -625,6 +642,67 @@ namespace FastGithub.DomainResolve
             }
 
             this.dnsEndPointAddress[endPoint] = reordered;
+        }
+
+        /// <summary>
+        /// 上报入口IP的真实下载吞吐
+        /// </summary>
+        /// <param name="endPoint">域名节点</param>
+        /// <param name="address">IP</param>
+        /// <param name="bytes">读取到的字节数</param>
+        /// <param name="elapsed">读取耗时</param>
+        public void ReportThroughput(DnsEndPoint endPoint, IPAddress address, long bytes, TimeSpan elapsed)
+        {
+            if (bytes <= 0 || elapsed <= TimeSpan.Zero)
+            {
+                return;
+            }
+
+            var samples = this.throughputSamples.GetOrAdd(endPoint, _ => new ConcurrentDictionary<IPAddress, ThroughputSample>());
+            samples[address] = new ThroughputSample(bytes / elapsed.TotalSeconds, Environment.TickCount64);
+        }
+
+        /// <summary>
+        /// 按真实下载吞吐对候选IP排序：有吞吐采样的入口按吞吐降序排在前面，没有采样的保持原顺序排在后面。
+        /// 测速探测只算TCP+TLS握手时延，Fastly等线路存在"握手快但吞吐极低"的入口，
+        /// 只按握手时延排序会让静态资源一直落在慢入口上，浏览器加载JS被拖到超时。
+        /// </summary>
+        /// <param name="endPoint">域名节点</param>
+        /// <param name="addresses">原候选顺序</param>
+        /// <returns></returns>
+        private IPAddress[] OrderByThroughput(DnsEndPoint endPoint, IPAddress[] addresses)
+        {
+            if (addresses.Length <= 1 || this.throughputSamples.TryGetValue(endPoint, out var samples) == false)
+            {
+                return addresses;
+            }
+
+            var now = Environment.TickCount64;
+            var expiration = (long)throughputSampleExpiration.TotalMilliseconds;
+            var measured = new List<(IPAddress Address, double BytesPerSecond)>(addresses.Length);
+            var unmeasured = new List<IPAddress>(addresses.Length);
+            foreach (var address in addresses)
+            {
+                if (samples.TryGetValue(address, out var sample) == true && now - sample.Ticks <= expiration)
+                {
+                    measured.Add((address, sample.BytesPerSecond));
+                }
+                else
+                {
+                    unmeasured.Add(address);
+                }
+            }
+
+            if (measured.Count == 0)
+            {
+                return addresses;
+            }
+
+            return measured
+                .OrderByDescending(item => item.BytesPerSecond)
+                .Select(item => item.Address)
+                .Concat(unmeasured)
+                .ToArray();
         }
 
         /// <summary>

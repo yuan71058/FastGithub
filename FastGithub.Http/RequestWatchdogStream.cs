@@ -44,10 +44,18 @@ namespace FastGithub.Http
         /// <summary>上传写入单次等待上限</summary>
         private static readonly TimeSpan writeTimeout = TimeSpan.FromSeconds(20d);
 
+        /// <summary>
+        /// 上报吞吐采样所需的最小读取量：太小的响应主要耗时在握手和首字节上，不能代表线路吞吐
+        /// </summary>
+        private const long minThroughputSampleBytes = 64 * 1024;
+
         private bool firstByteReceived;
         private long windowStartTicks;
         private long windowBytes;
         private int failureReported;
+        private long firstReadTicks;
+        private long totalBytes;
+        private int throughputReported;
 
         public RequestWatchdogStream(Stream inner, DnsEndPoint endPoint, IPAddress address, IDomainResolver domainResolver)
         {
@@ -122,9 +130,11 @@ namespace FastGithub.Http
             if (read > 0)
             {
                 var now = Environment.TickCount64;
+                this.totalBytes += read;
                 if (this.firstByteReceived == false)
                 {
                     this.firstByteReceived = true;
+                    this.firstReadTicks = now;
                     this.windowStartTicks = now;
                     this.windowBytes = read;
                 }
@@ -193,10 +203,42 @@ namespace FastGithub.Http
             }
         }
 
+        /// <summary>
+        /// 连接结束时上报这条连接的真实下载吞吐：握手时延只反映建连快慢，
+        /// Fastly等线路存在握手快但吞吐极低的入口，候选排序需要真实吞吐做依据
+        /// </summary>
+        private void ReportThroughput()
+        {
+            if (Interlocked.Exchange(ref this.throughputReported, 1) == 1)
+            {
+                return;
+            }
+
+            if (this.failureReported == 1 || this.totalBytes < minThroughputSampleBytes)
+            {
+                return;
+            }
+
+            var elapsed = Environment.TickCount64 - this.firstReadTicks;
+            if (elapsed <= 0)
+            {
+                return;
+            }
+
+            try
+            {
+                this.domainResolver.ReportThroughput(this.endPoint, this.address, this.totalBytes, TimeSpan.FromMilliseconds(elapsed));
+            }
+            catch (Exception)
+            {
+            }
+        }
+
         protected override void Dispose(bool disposing)
         {
             if (disposing == true)
             {
+                this.ReportThroughput();
                 this.inner.Dispose();
             }
             base.Dispose(disposing);
@@ -204,6 +246,7 @@ namespace FastGithub.Http
 
         public override async ValueTask DisposeAsync()
         {
+            this.ReportThroughput();
             await this.inner.DisposeAsync().ConfigureAwait(false);
             await base.DisposeAsync().ConfigureAwait(false);
         }

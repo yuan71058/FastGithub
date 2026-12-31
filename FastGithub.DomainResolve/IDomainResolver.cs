@@ -1,4 +1,5 @@
-﻿using System.Collections.Generic;
+﻿using System;
+using System.Collections.Generic;
 using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
@@ -66,6 +67,16 @@ namespace FastGithub.DomainResolve
         /// <param name="endPoint">域名节点</param>
         /// <param name="address">成功的IP</param>
         void ReportSuccess(DnsEndPoint endPoint, IPAddress address);
+
+        /// <summary>
+        /// 上报某个域名入口IP的真实下载吞吐，后续请求按吞吐优先选择入口
+        /// （握手时延只反映建连快慢，握手快但吞吐极低的入口会把静态资源拖到超时）
+        /// </summary>
+        /// <param name="endPoint">域名节点</param>
+        /// <param name="address">IP</param>
+        /// <param name="bytes">读取到的字节数</param>
+        /// <param name="elapsed">读取耗时</param>
+        void ReportThroughput(DnsEndPoint endPoint, IPAddress address, long bytes, TimeSpan elapsed);
 
         /// <summary>
         /// 判断IP是否已被上报失败（短期拉黑）
