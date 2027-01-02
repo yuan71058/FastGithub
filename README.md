@@ -1,6 +1,6 @@
 # FastGithub
 
-![Version](https://img.shields.io/badge/version-2.7.3-blue)
+![Version](https://img.shields.io/badge/version-2.7.5-blue)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-informational)
 ![Framework](https://img.shields.io/badge/.NET-7.0-512BD4)
 ![UI](https://img.shields.io/badge/UI-WPF%20(net45)-9E9E9E)
@@ -593,6 +593,13 @@ powershell -ExecutionPolicy Bypass -File .\tools\Update-FastGithubIp.ps1 -Root E
 ---
 
 ## 更新日志
+
+### v2.7.5 (2027-01-02)
+
+**维护发布版**：版本号更新至 2.7.5，沿用 v2.7.3 的静态资源完整缓冲、按实测吞吐排序候选 IP 等修复，重新编译五平台发布包并更新自动更新清单。
+
+- **版本号**：2.7.3 → **2.7.5**
+- **发布产物**：Windows x64（含 UI）、Linux x64 / arm64、macOS x64 / arm64 五个平台升级包，同步更新 `latest.json`、`SHA256SUMS.txt` 及签名文件
 
 ### v2.7.3 (2026-12-31)
 
