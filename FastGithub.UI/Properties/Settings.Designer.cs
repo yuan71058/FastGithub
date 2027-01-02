@@ -106,20 +106,5 @@ namespace FastGithub.UI.Properties {
                 this["AutoUpdate"] = value;
             }
         }
-        
-        /// <summary>
-        /// 更新IP时是否同时刷新系统DNS缓存
-        /// </summary>
-        [global::System.Configuration.UserScopedSettingAttribute()]
-        [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]
-        [global::System.Configuration.DefaultSettingValueAttribute("False")]
-        public bool FlushDnsOnRefresh {
-            get {
-                return ((bool)(this["FlushDnsOnRefresh"]));
-            }
-            set {
-                this["FlushDnsOnRefresh"] = value;
-            }
-        }
     }
 }

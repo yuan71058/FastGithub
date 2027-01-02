@@ -1,13 +1,11 @@
 ﻿using System;
 using System.ComponentModel;
 using System.Diagnostics;
-using System.Net.Http;
 using System.Reflection;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Threading;
-using Newtonsoft.Json;
 
 namespace FastGithub.UI
 {
@@ -19,20 +17,7 @@ namespace FastGithub.UI
         private readonly System.Windows.Forms.NotifyIcon notifyIcon;
         private readonly DispatcherTimer autoRefreshTimer;
         private readonly DispatcherTimer autoUpdateTimer;
-        private readonly DispatcherTimer browserBypassTimer;
-        private readonly HttpClient browserBypassClient = new HttpClient { Timeout = TimeSpan.FromSeconds(2d) };
-        private DateTime lastBrowserBypassTipTime = DateTime.MinValue;
         private const string FASTGITHUB_UI = "FastGithub.UI";
-
-        /// <summary>
-        /// 检测浏览器是否绕过FastGithub直连GitHub真实IP的间隔
-        /// </summary>
-        private static readonly TimeSpan browserBypassInterval = TimeSpan.FromSeconds(10d);
-
-        /// <summary>
-        /// 浏览器直连提示的最小间隔，避免持续直连时反复弹气泡
-        /// </summary>
-        private static readonly TimeSpan browserBypassTipCooldown = TimeSpan.FromMinutes(5d);
 
         /// <summary>
         /// 启动后自动更新IP前的等待时间，留出后端加载驱动与首轮初始化的时间
@@ -104,10 +89,6 @@ namespace FastGithub.UI
             this.autoUpdateTimer = new DispatcherTimer();
             this.autoUpdateTimer.Tick += async (s, e) => await this.OnAutoUpdateTickAsync();
             this.ResetAutoUpdateTimer();
-
-            this.browserBypassTimer = new DispatcherTimer { Interval = browserBypassInterval };
-            this.browserBypassTimer.Tick += async (s, e) => await this.CheckBrowserBypassAsync();
-            this.browserBypassTimer.Start();
 
             if (Properties.Settings.Default.StartMinimized)
             {
@@ -251,49 +232,6 @@ namespace FastGithub.UI
         }
 
         /// <summary>
-        /// 检测浏览器是否缓存了GitHub真实IP而绕过FastGithub直连，只提示不结束浏览器
-        /// </summary>
-        /// <returns></returns>
-        private async Task CheckBrowserBypassAsync()
-        {
-            try
-            {
-                var baseUri = await UiApi.GetBaseUriAsync();
-                var json = await this.browserBypassClient.GetStringAsync($"{baseUri}/browserBypass");
-                var info = JsonConvert.DeserializeObject<BrowserBypassInfo>(json);
-                if (info == null || info.Bypass == false)
-                {
-                    return;
-                }
-
-                if (DateTime.Now - this.lastBrowserBypassTipTime < browserBypassTipCooldown)
-                {
-                    return;
-                }
-
-                this.lastBrowserBypassTipTime = DateTime.Now;
-                var message = "检测到浏览器正在直连GitHub旧IP，如页面打不开请完全关闭并重新打开浏览器";
-                this.ShowStatus(message);
-                if (Properties.Settings.Default.ShowBalloon == true)
-                {
-                    this.notifyIcon.ShowBalloonTip(8000, FASTGITHUB_UI, message, System.Windows.Forms.ToolTipIcon.Warning);
-                }
-            }
-            catch (Exception)
-            {
-            }
-        }
-
-        private sealed class BrowserBypassInfo
-        {
-            public bool Bypass { get; set; }
-
-            public string Process { get; set; } = string.Empty;
-
-            public string Address { get; set; } = string.Empty;
-        }
-
-        /// <summary>
         /// 更新过程反馈
         /// </summary>
         private void OnUpdateReported(object sender, UpdateEventArgs e)
@@ -366,8 +304,6 @@ namespace FastGithub.UI
         {
             this.autoRefreshTimer.Stop();
             this.autoUpdateTimer.Stop();
-            this.browserBypassTimer.Stop();
-            this.browserBypassClient.Dispose();
             IpRefreshService.Reported -= this.OnRefreshReported;
             UpdateService.Reported -= this.OnUpdateReported;
             ((INotifyPropertyChanged)Properties.Settings.Default).PropertyChanged -= this.OnSettingChanged;

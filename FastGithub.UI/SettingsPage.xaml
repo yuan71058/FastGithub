@@ -91,8 +91,6 @@
                         <Button x:Name="openCacheButton" Style="{StaticResource ActionButtonStyle}" Content="查看 IP 缓存" Click="OpenCacheButton_Click"/>
                     </WrapPanel>
                     <TextBlock x:Name="lastRefreshText" Style="{StaticResource HintStyle}" Margin="0,2,0,0" Text="上次更新：本次运行尚未更新"/>
-                    <CheckBox x:Name="flushDnsOnRefreshCheckBox" Content="更新 IP 时同时刷新 Windows 系统 DNS 缓存" Checked="FlushDnsOnRefreshCheckBox_Changed" Unchecked="FlushDnsOnRefreshCheckBox_Changed"/>
-                    <TextBlock Style="{StaticResource HintStyle}" Text="开启后每次更新 IP 都会执行等同 ipconfig /flushdns 的系统缓存清理；浏览器自身缓存的旧 IP 不受影响，如页面仍打不开请完全重启浏览器。"/>
                 </StackPanel>
             </Border>
 

@@ -40,7 +40,6 @@ namespace FastGithub.UI
             this.autoRefreshOnStartCheckBox.IsChecked = settings.AutoRefreshOnStart;
             this.autoUpdateCheckBox.IsChecked = settings.AutoUpdate;
             this.showBalloonCheckBox.IsChecked = settings.ShowBalloon;
-            this.flushDnsOnRefreshCheckBox.IsChecked = settings.FlushDnsOnRefresh;
 
             var hours = settings.AutoRefreshHours;
             var matched = false;
@@ -117,17 +116,6 @@ namespace FastGithub.UI
             }
 
             Properties.Settings.Default.ShowBalloon = this.showBalloonCheckBox.IsChecked ?? false;
-            Properties.Settings.Default.Save();
-        }
-
-        private void FlushDnsOnRefreshCheckBox_Changed(object sender, RoutedEventArgs e)
-        {
-            if (this.loading == true)
-            {
-                return;
-            }
-
-            Properties.Settings.Default.FlushDnsOnRefresh = this.flushDnsOnRefreshCheckBox.IsChecked ?? false;
             Properties.Settings.Default.Save();
         }
 

@@ -164,27 +164,6 @@ namespace FastGithub
             // UI探测后端内部通信端口
             app.MapGet("/ping", context => context.Response.WriteAsync(FASTGITHUB));
 
-            // UI定时检测浏览器是否缓存了GitHub真实IP并绕过FastGithub直连
-            app.MapGet("/browserBypass", context =>
-            {
-                context.Response.ContentType = "application/json;charset=utf-8";
-                if (OperatingSystem.IsWindows() == false)
-                {
-                    return context.Response.WriteAsync("{\"bypass\":false}");
-                }
-
-                var detector = context.RequestServices.GetRequiredService<IBrowserBypassDetector>();
-                var result = detector.Detect();
-                if (result == null)
-                {
-                    return context.Response.WriteAsync("{\"bypass\":false}");
-                }
-
-                var processName = result.ProcessName.Replace("\"", string.Empty);
-                var json = $"{{\"bypass\":true,\"process\":\"{processName}\",\"address\":\"{result.Address}\"}}";
-                return context.Response.WriteAsync(json);
-            });
-
             // 无管理员PAC降级模式使用的代理自动配置脚本
             app.MapGet("/proxy.pac", async context =>
             {

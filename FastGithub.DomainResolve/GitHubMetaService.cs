@@ -38,31 +38,6 @@ namespace FastGithub.DomainResolve
         };
 
         private static readonly IPAddress[] empty = Array.Empty<IPAddress>();
-        private static readonly string[] emptyCidrs = Array.Empty<string>();
-        private static readonly string[] fallbackCidrs =
-        {
-            "185.199.108.0/22",
-            "140.82.112.0/20",
-            "192.30.252.0/22",
-            "20.205.243.0/24",
-            "20.207.73.0/24",
-            "20.200.245.0/24",
-            "20.27.177.0/24",
-            "20.29.134.0/24",
-            "20.26.156.0/24",
-            "20.233.83.0/24",
-            "20.87.245.0/24",
-            "20.6.7.0/24",
-            "20.247.166.0/24",
-            "57.155.223.0/24",
-            "4.228.31.0/24",
-            "4.237.22.0/24",
-            "4.196.32.0/24",
-            "4.195.217.0/24",
-            "4.187.247.0/24",
-            "20.250.119.0/24",
-            "20.201.28.0/24",
-        };
         private readonly ILogger<GitHubMetaService> logger;
 
         private volatile Snapshot snapshot = Snapshot.Empty;
@@ -70,9 +45,9 @@ namespace FastGithub.DomainResolve
         /// <summary>
         /// 官方IP段快照
         /// </summary>
-        public sealed record Snapshot(DateTimeOffset UpdatedAt, IPAddress[] Web, IPAddress[] Api, IPAddress[] Git, IPAddress[] Pages, string[] Cidrs)
+        public sealed record Snapshot(DateTimeOffset UpdatedAt, IPAddress[] Web, IPAddress[] Api, IPAddress[] Git, IPAddress[] Pages)
         {
-            public static Snapshot Empty { get; } = new(DateTimeOffset.MinValue, empty, empty, empty, empty, emptyCidrs);
+            public static Snapshot Empty { get; } = new(DateTimeOffset.MinValue, empty, empty, empty, empty);
         }
 
         /// <summary>
@@ -124,43 +99,6 @@ namespace FastGithub.DomainResolve
         }
 
         /// <summary>
-        /// 判断IPv4地址是否属于GitHub官方网段或Fastly静态资源网段
-        /// 用于识别浏览器缓存了真实IP后绕过FastGithub直连的情况
-        /// </summary>
-        /// <param name="address"></param>
-        /// <returns></returns>
-        public bool IsGitHubAddress(IPAddress address)
-        {
-            if (address.AddressFamily != AddressFamily.InterNetwork)
-            {
-                return false;
-            }
-
-            var value = ToUInt32(address);
-            var current = this.snapshot;
-            foreach (var cidr in current.Cidrs)
-            {
-                if (IsInCidr(value, cidr) == true)
-                {
-                    return true;
-                }
-            }
-
-            foreach (var cidr in fallbackCidrs)
-            {
-                if (IsInCidr(value, cidr) == true)
-                {
-                    return true;
-                }
-            }
-
-            return current.Web.Contains(address)
-                || current.Api.Contains(address)
-                || current.Git.Contains(address)
-                || current.Pages.Contains(address);
-        }
-
-        /// <summary>
         /// 同步官方IP段
         /// </summary>
         /// <param name="cancellationToken"></param>
@@ -188,14 +126,13 @@ namespace FastGithub.DomainResolve
                 var api = ParseAddresses(root, "api", 16);
                 var git = ParseAddresses(root, "git", 16);
                 var pages = ParseAddresses(root, "pages", 16);
-                var cidrs = ParseCidrs(root);
                 if (web.Length == 0 && api.Length == 0)
                 {
                     this.logger.LogWarning("GitHub官方IP段同步结果为空，保留已有候选");
                     return false;
                 }
 
-                var updated = new Snapshot(DateTimeOffset.Now, web, api, git, pages, cidrs);
+                var updated = new Snapshot(DateTimeOffset.Now, web, api, git, pages);
                 this.snapshot = updated;
                 SaveCache(updated);
                 this.logger.LogInformation($"GitHub官方IP段同步完成：web {web.Length}个、api {api.Length}个、git {git.Length}个、pages {pages.Length}个");
@@ -314,87 +251,6 @@ namespace FastGithub.DomainResolve
         }
 
         /// <summary>
-        /// 解析meta中所有IPv4 CIDR网段，用于判断浏览器连接的目标是否属于GitHub
-        /// </summary>
-        /// <param name="root"></param>
-        /// <returns></returns>
-        private static string[] ParseCidrs(JsonElement root)
-        {
-            var result = new List<string>();
-            var exists = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var property in root.EnumerateObject())
-            {
-                if (property.Value.ValueKind != JsonValueKind.Array)
-                {
-                    continue;
-                }
-
-                foreach (var item in property.Value.EnumerateArray())
-                {
-                    if (item.ValueKind != JsonValueKind.String)
-                    {
-                        continue;
-                    }
-
-                    var text = item.GetString()?.Trim();
-                    if (string.IsNullOrEmpty(text) == false && TryParseCidr(text!, out _, out _) == true && exists.Add(text!) == true)
-                    {
-                        result.Add(text!);
-                    }
-                }
-            }
-
-            return result.ToArray();
-        }
-
-        /// <summary>
-        /// IPv4地址转无符号整数
-        /// </summary>
-        private static uint ToUInt32(IPAddress address)
-        {
-            var bytes = address.GetAddressBytes();
-            return (uint)(bytes[0] << 24 | bytes[1] << 16 | bytes[2] << 8 | bytes[3]);
-        }
-
-        /// <summary>
-        /// 解析IPv4 CIDR
-        /// </summary>
-        private static bool TryParseCidr(string text, out uint network, out int prefix)
-        {
-            network = 0;
-            prefix = 32;
-            var slash = text.IndexOf('/');
-            var addressText = slash >= 0 ? text[..slash] : text;
-            if (IPAddress.TryParse(addressText, out var address) == false || address.AddressFamily != AddressFamily.InterNetwork)
-            {
-                return false;
-            }
-
-            if (slash >= 0 && (int.TryParse(text[(slash + 1)..], out prefix) == false || prefix < 0 || prefix > 32))
-            {
-                return false;
-            }
-
-            var mask = prefix == 0 ? 0u : 0xFFFFFFFFu << (32 - prefix);
-            network = ToUInt32(address) & mask;
-            return true;
-        }
-
-        /// <summary>
-        /// 地址是否在CIDR内
-        /// </summary>
-        private static bool IsInCidr(uint value, string cidr)
-        {
-            if (TryParseCidr(cidr, out var network, out var prefix) == false)
-            {
-                return false;
-            }
-
-            var mask = prefix == 0 ? 0u : 0xFFFFFFFFu << (32 - prefix);
-            return (value & mask) == network;
-        }
-
-        /// <summary>
         /// 把IPv4网段展开为少量候选地址
         /// </summary>
         /// <param name="cidr"></param>
@@ -506,7 +362,6 @@ namespace FastGithub.DomainResolve
                 IPAddress[] api = empty;
                 IPAddress[] git = empty;
                 IPAddress[] pages = empty;
-                string[] cidrs = emptyCidrs;
                 foreach (var line in File.ReadAllLines(CACHE_FILE))
                 {
                     var index = line.IndexOf('=');
@@ -537,13 +392,9 @@ namespace FastGithub.DomainResolve
                     {
                         pages = ParseAddressLine(value);
                     }
-                    else if (key == "cidrs")
-                    {
-                        cidrs = value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-                    }
                 }
 
-                return new Snapshot(updatedAt, web, api, git, pages, cidrs);
+                return new Snapshot(updatedAt, web, api, git, pages);
             }
             catch (Exception)
             {
@@ -565,7 +416,6 @@ namespace FastGithub.DomainResolve
                 builder.AppendLine($"api={string.Join(',', value.Api.Select(item => item.ToString()))}");
                 builder.AppendLine($"git={string.Join(',', value.Git.Select(item => item.ToString()))}");
                 builder.AppendLine($"pages={string.Join(',', value.Pages.Select(item => item.ToString()))}");
-                builder.AppendLine($"cidrs={string.Join(',', value.Cidrs)}");
                 File.WriteAllText(CACHE_FILE, builder.ToString());
             }
             catch (Exception)
