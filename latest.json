@@ -4,43 +4,43 @@
   "channel": "stable",
   "tag": "v2.7.5",
   "repo": "yuan71058/FastGithub",
-  "published_at": "2027-01-02T00:49:21Z",
-  "notes": "FastGithub v2.7.5 维护发布版：版本号更新至 2.7.5，沿用 v2.7.3 的静态资源完整缓冲与按实测吞吐排序候选 IP 修复，重新编译五平台发布包并更新自动更新清单",
+  "published_at": "2027-01-02T01:11:20Z",
+  "notes": "FastGithub v2.7.5 维护发布版：新增浏览器旧IP直连GitHub提示（仅托盘提醒，不结束浏览器）与更新IP时可选刷新系统DNS缓存；沿用v2.7.3静态资源完整缓冲与按实测吞吐排序候选IP修复",
   "allowDowngrade": false,
   "assets": [
     {
       "name": "fastgithub_win-x64.zip",
       "platform": "win-x64",
-      "size": 18044968,
-      "sha256": "087B5BF35AF691C298D04998C086B9056E65B6AB66FE7D650EAFBD3EF72EBCEF",
+      "size": 18049460,
+      "sha256": "C4DB3EA0E05F42C2700654A2B03C1A51EB3CA9DC5D53A8CD3F6C41CA878CEFE7",
       "url": "https://github.com/yuan71058/FastGithub/releases/download/v2.7.5/fastgithub_win-x64.zip"
     },
     {
       "name": "fastgithub_linux-x64.zip",
       "platform": "linux-x64",
-      "size": 17386681,
-      "sha256": "FA1DE0CB084E1FC76F2A3C8E4461E9154962303E2838C733A48CE23A963E1EE8",
+      "size": 17389854,
+      "sha256": "3299C2DA980DAF057E02E20B271467EF3A73C1E0EE0A0EB2734709845B42549F",
       "url": "https://github.com/yuan71058/FastGithub/releases/download/v2.7.5/fastgithub_linux-x64.zip"
     },
     {
       "name": "fastgithub_linux-arm64.zip",
       "platform": "linux-arm64",
-      "size": 16578190,
-      "sha256": "3F850E4622CA733E1D19F92D387286021FB8F0E1A6F63600BF613B07DB980CA3",
+      "size": 16582089,
+      "sha256": "1CE3FEE4223652FA1965431A4B54E541BE28B46CAC735E35E7390A60B2C4D06F",
       "url": "https://github.com/yuan71058/FastGithub/releases/download/v2.7.5/fastgithub_linux-arm64.zip"
     },
     {
       "name": "fastgithub_osx-x64.zip",
       "platform": "mac-x64",
-      "size": 17452428,
-      "sha256": "42BFF9F17275FDA5DDA12225DFED760316F8A85F1A694730627706B2327360D4",
+      "size": 17456350,
+      "sha256": "A2ED21FB48A3CFA216179B5D4D1868D5B59454F2DB172786DA246857C4A078B7",
       "url": "https://github.com/yuan71058/FastGithub/releases/download/v2.7.5/fastgithub_osx-x64.zip"
     },
     {
       "name": "fastgithub_osx-arm64.zip",
       "platform": "mac-arm64",
-      "size": 16740306,
-      "sha256": "668922D71A218FFBE1148C8CF5A5AC775C76A385080332CD7AF866272673C7E1",
+      "size": 16742565,
+      "sha256": "44ABE53792F33D95102B61095B1FC2533005C5BA187E975FA29B25E29B0E9177",
       "url": "https://github.com/yuan71058/FastGithub/releases/download/v2.7.5/fastgithub_osx-arm64.zip"
     }
   ]

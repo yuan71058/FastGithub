@@ -596,9 +596,11 @@ powershell -ExecutionPolicy Bypass -File .\tools\Update-FastGithubIp.ps1 -Root E
 
 ### v2.7.5 (2027-01-02)
 
-**维护发布版**：版本号更新至 2.7.5，沿用 v2.7.3 的静态资源完整缓冲、按实测吞吐排序候选 IP 等修复，重新编译五平台发布包并更新自动更新清单。
+**维护发布版**：版本号更新至 2.7.5，沿用 v2.7.3 的静态资源完整缓冲、按实测吞吐排序候选 IP 等修复，并新增浏览器旧 IP 直连提示与「更新 IP 时刷新系统 DNS 缓存」可选开关，重新编译五平台发布包并更新自动更新清单。
 
 - **版本号**：2.7.3 → **2.7.5**
+- **浏览器旧 IP 直连提示**：后台定时检查浏览器进程的 TCP 连接，发现浏览器绕过 FastGithub 直连 GitHub/Fastly 真实 IP 时，仅在托盘气泡和状态栏提示「请完全关闭并重新打开浏览器」，不会结束浏览器进程
+- **更新 IP 可选刷新系统 DNS**：设置页「IP 更新」新增「更新 IP 时同时刷新 Windows 系统 DNS 缓存」开关（默认关闭），开启后每次更新 IP 一并调用系统 `DnsFlushResolverCache` 清理系统 DNS 缓存
 - **发布产物**：Windows x64（含 UI）、Linux x64 / arm64、macOS x64 / arm64 五个平台升级包，同步更新 `latest.json`、`SHA256SUMS.txt` 及签名文件
 
 ### v2.7.3 (2026-12-31)
