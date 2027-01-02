@@ -26,6 +26,22 @@ namespace FastGithub.UI
             }
 
             var settings = Properties.Settings.Default;
+            try
+            {
+                // 新版本首次启动时把旧版本的界面设置（如气泡提醒、刷新DNS缓存）迁移过来，
+                // 避免升级后选项被重置为默认值
+                var userConfig = ConfigurationManager.OpenExeConfiguration(ConfigurationUserLevel.PerUserRoamingAndLocal);
+                if (userConfig.HasFile == false)
+                {
+                    settings.Upgrade();
+                    settings.Save();
+                }
+            }
+            catch (Exception ex)
+            {
+                LogError("SettingsUpgrade", ex);
+            }
+
             if (settings.AutoStart)
             {
                 SetAutoStart(true);
