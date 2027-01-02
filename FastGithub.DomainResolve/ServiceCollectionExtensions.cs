@@ -23,6 +23,7 @@ namespace FastGithub
             services.TryAddSingleton<PersistenceService>();
             services.TryAddSingleton<IPAddressService>();
             services.TryAddSingleton<IDomainResolver, DomainResolver>();
+            services.TryAddSingleton<IBrowserBypassDetector, BrowserBypassDetector>();
             services.AddHostedService<DomainResolveHostedService>();
             return services;
         }

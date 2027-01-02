@@ -1,5 +1,6 @@
 using System;
 using System.Net.Http;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
@@ -58,6 +59,31 @@ namespace FastGithub.UI
         /// 上一次刷新是否成功
         /// </summary>
         public static bool LastSucceeded { get; private set; }
+
+        [DllImport("dnsapi.dll", EntryPoint = "DnsFlushResolverCache", SetLastError = true)]
+        private static extern void DnsFlushResolverCache();
+
+        /// <summary>
+        /// 刷新Windows系统DNS解析缓存
+        /// </summary>
+        /// <returns></returns>
+        private static bool TryFlushSystemDns()
+        {
+            if (Environment.OSVersion.Platform != PlatformID.Win32NT)
+            {
+                return false;
+            }
+
+            try
+            {
+                DnsFlushResolverCache();
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
 
         /// <summary>
         /// 触发一次IP刷新
@@ -122,6 +148,11 @@ namespace FastGithub.UI
                         if (result.TimedOut == true)
                         {
                             message += "；未完成的域名保留原IP，可稍后再次更新";
+                        }
+
+                        if (Properties.Settings.Default.FlushDnsOnRefresh == true)
+                        {
+                            message += TryFlushSystemDns() ? "；已刷新系统DNS缓存" : "；刷新系统DNS缓存失败";
                         }
                     }
                 }
