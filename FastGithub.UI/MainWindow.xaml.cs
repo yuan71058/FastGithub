@@ -256,11 +256,6 @@ namespace FastGithub.UI
         /// <returns></returns>
         private async Task CheckBrowserBypassAsync()
         {
-            if (Properties.Settings.Default.BrowserBypassTip == false)
-            {
-                return;
-            }
-
             try
             {
                 var baseUri = await UiApi.GetBaseUriAsync();
