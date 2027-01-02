@@ -101,7 +101,7 @@
                 <StackPanel>
                     <TextBlock Style="{StaticResource CardTitleStyle}" Text="提醒"/>
                     <CheckBox x:Name="showBalloonCheckBox" Content="在托盘弹出气泡提醒" Checked="ShowBalloonCheckBox_Changed" Unchecked="ShowBalloonCheckBox_Changed"/>
-                    <TextBlock Style="{StaticResource HintStyle}" Text="关闭后仍会在主窗口底部状态栏显示结果，只是不再弹系统气泡。"/>
+                    <TextBlock Style="{StaticResource HintStyle}" Text="关闭后不再弹系统气泡，也不再提示浏览器直连 GitHub 旧 IP；其它结果仍会在主窗口底部状态栏显示。"/>
                 </StackPanel>
             </Border>
 

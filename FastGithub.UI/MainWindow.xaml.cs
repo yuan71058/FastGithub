@@ -256,6 +256,12 @@ namespace FastGithub.UI
         /// <returns></returns>
         private async Task CheckBrowserBypassAsync()
         {
+            // 旧IP提示归在「在托盘弹出气泡提醒」开关下，关闭后不再检测也不再提示
+            if (Properties.Settings.Default.ShowBalloon == false)
+            {
+                return;
+            }
+
             try
             {
                 var baseUri = await UiApi.GetBaseUriAsync();
@@ -274,10 +280,7 @@ namespace FastGithub.UI
                 this.lastBrowserBypassTipTime = DateTime.Now;
                 var message = "检测到浏览器正在直连GitHub旧IP，如页面打不开请完全关闭并重新打开浏览器";
                 this.ShowStatus(message);
-                if (Properties.Settings.Default.ShowBalloon == true)
-                {
-                    this.notifyIcon.ShowBalloonTip(8000, FASTGITHUB_UI, message, System.Windows.Forms.ToolTipIcon.Warning);
-                }
+                this.notifyIcon.ShowBalloonTip(8000, FASTGITHUB_UI, message, System.Windows.Forms.ToolTipIcon.Warning);
             }
             catch (Exception)
             {
