@@ -1,6 +1,6 @@
 # FastGithub
 
-![Version](https://img.shields.io/badge/version-2.7.5-blue)
+![Version](https://img.shields.io/badge/version-2.7.6-blue)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-informational)
 ![Framework](https://img.shields.io/badge/.NET-7.0-512BD4)
 ![UI](https://img.shields.io/badge/UI-WPF%20(net45)-9E9E9E)
@@ -593,6 +593,16 @@ powershell -ExecutionPolicy Bypass -File .\tools\Update-FastGithubIp.ps1 -Root E
 ---
 
 ## 更新日志
+
+### v2.7.6 (2027-01-02)
+
+**旧 IP 提示修复版**：修复浏览器旧 IP 直连提示被微软 Azure 大网段误触发而反复弹出的问题，并将该提示并入「在托盘弹出气泡提醒」开关。
+
+修复：
+
+- **旧 IP 检测仅使用精确网段**：`GitHubMetaService.ParseCidrs` 改为只解析 meta 的 `web` / `api` / `git` / `pages` 字段，不再纳入 `actions` / `codespaces` / `copilot` 等字段中的微软 Azure 大网段；Edge 连接 `*.events.data.microsoft.com` 等微软服务不再被误判为直连 GitHub 旧 IP
+- **旧 IP 提示归入气泡提醒开关**：关闭「设置 → 提醒 → 在托盘弹出气泡提醒」后不再检测也不再提示浏览器直连 GitHub 旧 IP（主窗口状态栏和托盘气泡都不出现）
+- **版本号**：2.7.5 → **2.7.6**
 
 ### v2.7.5 (2027-01-02)
 
