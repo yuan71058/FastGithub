@@ -17,11 +17,16 @@
 - 开启后，每次更新 IP 成功时会一并调用系统 `DnsFlushResolverCache` 清理系统 DNS 缓存，并在完成提示中显示「已刷新系统DNS缓存」。
 - 浏览器自身的旧 IP/连接缓存无法由系统接口清理，仍建议按提示完全重启浏览器。
 
-### 3. 版本号
+### 3. 界面设置跨版本保留
+
+- 新版本首次启动且当前版本尚无配置时，自动调用 `Settings.Default.Upgrade()` 迁移旧版本 `user.config` 并保存。
+- 「在托盘弹出气泡提醒」「更新 IP 时同时刷新 Windows 系统 DNS 缓存」等勾选状态在重启与后续升级后保持原状态。
+
+### 4. 版本号
 
 - 2.7.3 → **2.7.5**（`Directory.Build.props`、UI 与后端可执行文件统一为 2.7.5）。
 
-### 4. 发布包与自动更新
+### 5. 发布包与自动更新
 
 - 重新编译五个平台自包含单文件发布包：
   - Windows x64（含 UI，`FastGithub.UI.exe` 使用 Costura.Fody 合并依赖）
@@ -47,7 +52,7 @@
 
 | 平台 | 文件 | 大小 |
 |---|---|---|
-| Windows x64（含 UI） | `fastgithub_win-x64.zip` | 17.21 MB |
+| Windows x64（含 UI） | `fastgithub_win-x64.zip` | 17.20 MB |
 | Linux x64 | `fastgithub_linux-x64.zip` | 16.58 MB |
 | Linux arm64 | `fastgithub_linux-arm64.zip` | 15.81 MB |
 | macOS x64 | `fastgithub_osx-x64.zip` | 16.65 MB |
