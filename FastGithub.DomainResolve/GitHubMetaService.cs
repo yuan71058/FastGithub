@@ -314,7 +314,8 @@ namespace FastGithub.DomainResolve
         }
 
         /// <summary>
-        /// 解析meta中所有IPv4 CIDR网段，用于判断浏览器连接的目标是否属于GitHub
+        /// 解析meta中 web/api/git/pages 的IPv4 CIDR网段，用于判断浏览器连接的目标是否属于GitHub
+        /// 不取 actions/codespaces/copilot 等字段，它们包含微软Azure大网段会误报
         /// </summary>
         /// <param name="root"></param>
         /// <returns></returns>
@@ -322,14 +323,14 @@ namespace FastGithub.DomainResolve
         {
             var result = new List<string>();
             var exists = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var property in root.EnumerateObject())
+            foreach (var propertyName in new[] { "web", "api", "git", "pages" })
             {
-                if (property.Value.ValueKind != JsonValueKind.Array)
+                if (root.TryGetProperty(propertyName, out var property) == false || property.ValueKind != JsonValueKind.Array)
                 {
                     continue;
                 }
 
-                foreach (var item in property.Value.EnumerateArray())
+                foreach (var item in property.EnumerateArray())
                 {
                     if (item.ValueKind != JsonValueKind.String)
                     {
