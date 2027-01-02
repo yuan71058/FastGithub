@@ -93,6 +93,21 @@ namespace FastGithub.UI.Properties {
         }
         
         /// <summary>
+        /// 是否提示浏览器直连GitHub旧IP
+        /// </summary>
+        [global::System.Configuration.UserScopedSettingAttribute()]
+        [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]
+        [global::System.Configuration.DefaultSettingValueAttribute("True")]
+        public bool BrowserBypassTip {
+            get {
+                return ((bool)(this["BrowserBypassTip"]));
+            }
+            set {
+                this["BrowserBypassTip"] = value;
+            }
+        }
+        
+        /// <summary>
         /// 是否自动检查并安装更新
         /// </summary>
         [global::System.Configuration.UserScopedSettingAttribute()]

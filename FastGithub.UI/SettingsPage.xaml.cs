@@ -40,6 +40,7 @@ namespace FastGithub.UI
             this.autoRefreshOnStartCheckBox.IsChecked = settings.AutoRefreshOnStart;
             this.autoUpdateCheckBox.IsChecked = settings.AutoUpdate;
             this.showBalloonCheckBox.IsChecked = settings.ShowBalloon;
+            this.browserBypassTipCheckBox.IsChecked = settings.BrowserBypassTip;
             this.flushDnsOnRefreshCheckBox.IsChecked = settings.FlushDnsOnRefresh;
 
             var hours = settings.AutoRefreshHours;
@@ -117,6 +118,17 @@ namespace FastGithub.UI
             }
 
             Properties.Settings.Default.ShowBalloon = this.showBalloonCheckBox.IsChecked ?? false;
+            Properties.Settings.Default.Save();
+        }
+
+        private void BrowserBypassTipCheckBox_Changed(object sender, RoutedEventArgs e)
+        {
+            if (this.loading == true)
+            {
+                return;
+            }
+
+            Properties.Settings.Default.BrowserBypassTip = this.browserBypassTipCheckBox.IsChecked ?? false;
             Properties.Settings.Default.Save();
         }
 

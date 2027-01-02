@@ -102,6 +102,8 @@
                     <TextBlock Style="{StaticResource CardTitleStyle}" Text="提醒"/>
                     <CheckBox x:Name="showBalloonCheckBox" Content="在托盘弹出气泡提醒" Checked="ShowBalloonCheckBox_Changed" Unchecked="ShowBalloonCheckBox_Changed"/>
                     <TextBlock Style="{StaticResource HintStyle}" Text="关闭后仍会在主窗口底部状态栏显示结果，只是不再弹系统气泡。"/>
+                    <CheckBox x:Name="browserBypassTipCheckBox" Content="检测到浏览器直连 GitHub 旧 IP 时提醒" Checked="BrowserBypassTipCheckBox_Changed" Unchecked="BrowserBypassTipCheckBox_Changed"/>
+                    <TextBlock Style="{StaticResource HintStyle}" Text="关闭后不再检查浏览器是否直连 GitHub 旧 IP，也不再弹旧 IP 提示（主窗口状态栏和托盘气泡都不会出现）。"/>
                 </StackPanel>
             </Border>
 
